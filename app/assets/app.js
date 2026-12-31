@@ -167,7 +167,12 @@
     State.snapLoading = API.snapshot(function (pn, pages) {
       State.snapProg = { pn: pn, pages: pages };
       var e = document.querySelector('#snapProg'); if (e) e.textContent = '正在加载全市场行情 ' + pn + '/' + pages + ' 页…';
-    }).then(function (rows) { State.snap = rows; State.snapAt = Date.now(); State.snapLoading = null; return rows; }).catch(function (e) { State.snapLoading = null; throw e; });
+    }).then(function (rows) {
+      // 东财按涨幅排序分页，盘中排序变动会造成跨页重复/遗漏：按代码去重
+      var seen = {}, uniq = [];
+      for (var i = 0; i < rows.length; i++) { var c = rows[i] && rows[i].code; if (c && !seen[c]) { seen[c] = 1; uniq.push(rows[i]); } }
+      State.snap = uniq; State.snapAt = Date.now(); State.snapLoading = null; return uniq;
+    }).catch(function (e) { State.snapLoading = null; throw e; });
     return State.snapLoading;
   }
   function setStamp() { var e = $('#dataStamp'); if (e) e.textContent = '更新 ' + nowTime().slice(11); }
@@ -201,10 +206,17 @@
       ctx.strokeStyle = s.color || '#f0b90b'; ctx.lineWidth = s.width || 1.6; ctx.stroke();
       if (s.fill) { ctx.lineTo(X(n - 1, n), h - B); ctx.lineTo(X(0, n), h - B); ctx.closePath(); var grad = ctx.createLinearGradient(0, T, 0, h - B); grad.addColorStop(0, s.fillColor || 'rgba(240,185,11,.25)'); grad.addColorStop(1, 'rgba(240,185,11,0)'); ctx.fillStyle = grad; ctx.fill(); }
     });
+    ctx.fillStyle = '#7c8798'; ctx.font = '10px sans-serif';
+    if (opts.yLabels !== false) {
+      ctx.textAlign = 'left'; ctx.textBaseline = 'top'; ctx.fillText(mx.toFixed(2), L + 2, T + 1);
+      ctx.textBaseline = 'bottom'; ctx.fillText(mn.toFixed(2), L + 2, h - B - 1);
+      ctx.textAlign = 'right'; ctx.textBaseline = 'top'; ctx.fillText(((mx + mn) / 2).toFixed(2), w - R - 2, T + 1);
+    }
     if (opts.labels && opts.labels.length) {
-      ctx.fillStyle = '#7c8798'; ctx.font = '10px sans-serif'; ctx.textBaseline = 'bottom';
-      ctx.textAlign = 'left'; ctx.fillText(String(opts.labels[0]).slice(0, 10), L, h - 1);
-      ctx.textAlign = 'right'; ctx.fillText(String(opts.labels[opts.labels.length - 1]).slice(0, 10), w - R, h - 1);
+      var lb = opts.labels; ctx.textBaseline = 'bottom';
+      ctx.textAlign = 'left'; ctx.fillText(String(lb[0]).slice(0, 10), L, h - 1);
+      if (lb.length > 2) { ctx.textAlign = 'center'; ctx.fillText(String(lb[Math.floor((lb.length - 1) / 2)]).slice(0, 10), w / 2, h - 1); }
+      ctx.textAlign = 'right'; ctx.fillText(String(lb[lb.length - 1]).slice(0, 10), w - R, h - 1);
     }
   }
   function mdLite(s) {
@@ -234,6 +246,8 @@
         '<div class="grid4"><div class="stat"><div class="k">上涨</div><div class="v up">' + up + '</div></div><div class="stat"><div class="k">下跌</div><div class="v down">' + dn + '</div></div><div class="stat"><div class="k">涨停</div><div class="v up">' + limU + '</div></div><div class="stat"><div class="k">跌停</div><div class="v down">' + limD + '</div></div></div>' +
         '<div class="row between" style="margin-top:8px"><span class="small muted">涨跌中位数 ' + pctSpan(med) + '</span><span class="small muted">两市成交 ' + fmt.money(amt) + '</span></div>' +
         '<div class="bar" style="margin-top:8px"><i style="width:' + (up + dn ? (up / (up + dn) * 100).toFixed(1) : 0) + '%;background:var(--up)"></i></div></div>';
+    } else {
+      h += '<div class="card" style="margin-top:10px"><h3>市场温度 <small>加载中…</small></h3><div class="note" id="snapProg">正在加载全市场行情…</div></div>';
     }
     h += '<div class="card"><h3>自选股 <small>点股票看详情 / 模拟交易</small></h3>';
     if (!State.watch.length) h += '<div class="empty">还没有自选，下面输入代码或名称添加</div>';
@@ -241,11 +255,12 @@
       h += '<div class="list">';
       State.watch.forEach(function (code) {
         var q = State.quotes[code];
-        h += '<div class="item" onclick="App.openStock(\'' + code + '\')"><div class="mid"><div class="nm">' + esc(q ? q.name : code) + '</div><div class="cd">' + code + '</div></div><div class="rt"><div class="px ' + cls(q && q.pct) + '">' + (q ? fmt.num(q.price) : '--') + '</div><div class="pc ' + cls(q && q.pct) + '">' + (q ? fmt.pctRaw(q.pct) : '--') + '</div></div></div>';
+        var dead = q && !(q.price > 0);
+        h += '<div class="item" onclick="App.openStock(\'' + code + '\')"><div class="mid"><div class="nm">' + esc(q && q.name ? q.name : code) + '</div><div class="cd">' + code + (dead ? ' · 无行情（退市/长期停牌）' : '') + '</div></div><div class="rt"><div class="px ' + cls(q && q.pct) + '">' + (q && q.price > 0 ? fmt.num(q.price) : '--') + '</div><div class="pc ' + cls(q && q.pct) + '">' + (q && q.price > 0 ? fmt.pctRaw(q.pct) : '--') + '</div></div><button class="icon-btn" style="width:28px;font-size:14px" title="移出自选" onclick="event.stopPropagation();App.removeWatch(\'' + code + '\')">✕</button></div>';
       });
       h += '</div>';
     }
-    h += '<div class="row" style="margin-top:10px"><input id="watchInput" placeholder="输入代码或名称，如 600519 / 茅台" style="flex:1" onkeydown="if(event.key===\'Enter\')App.addWatch()"><button class="btn gold sm" onclick="App.addWatch()">加自选</button></div></div>';
+    h += '<div class="row" style="margin-top:10px"><input id="watchInput" placeholder="搜索代码或名称，如 600519 / 茅台" style="flex:1" onkeydown="if(event.key===\'Enter\')App.searchStock()"><button class="btn gold sm" onclick="App.searchStock()">搜索</button></div></div>';
     h += '<div class="disclaimer">数据来源：东方财富公开行情接口，可能存在延迟；本 App 仅供个人量化研究与模拟训练，不构成投资建议，不接入实盘交易。</div>';
     $('#view').innerHTML = h;
   }
@@ -257,16 +272,34 @@
     Promise.all(jobs).then(function () { if (State.tab === 'home') renderHome(); });
     if (!State.snap) { loadSnapshot(false).then(function () { if (State.tab === 'home') renderHome(); }).catch(function (e) {}); } else { renderHome(); }
   }
-  function addWatch() {
-    var v = ($('#watchInput').value || '').trim(); if (!v) return;
-    var code = null;
-    if (/^\d{6}$/.test(v)) code = v;
-    else if (State.snap) { for (var i = 0; i < State.snap.length; i++) { if (State.snap[i].name.indexOf(v) >= 0) { code = State.snap[i].code; break; } } }
-    if (!code) { toast('没找到，请输入6位代码或准确名称'); return; }
+  function addWatchCode(code) {
     if (State.watch.indexOf(code) >= 0) { toast('已在自选里'); return; }
-    State.watch.push(code); store.set('watch', State.watch);
-    API.quotes([code]).then(function (m) { Object.assign(State.quotes, m); renderHome(); }).catch(function () { renderHome(); });
+    API.quotes([code]).then(function (m) {
+      var q = m[code];
+      if (!q || !(q.price > 0)) { toast('没取到该代码的行情，请检查是否输错'); return; }
+      State.watch.push(code); store.set('watch', State.watch); Object.assign(State.quotes, m); toast('已加入自选');
+      if (State.tab === 'home') renderHome();
+    }).catch(function (e) { toast('行情失败：' + e.message); });
   }
+  function removeWatch(code) {
+    var i = State.watch.indexOf(code); if (i < 0) return;
+    State.watch.splice(i, 1); store.set('watch', State.watch); renderHome(); toast('已移出自选');
+  }
+  function searchStock() {
+    var v = ($('#watchInput').value || '').trim(); if (!v) return;
+    if (/^\d{6}$/.test(v)) { openStock(v); return; }
+    if (!State.snap) { toast('全市场行情还在加载，请稍候；或直接输入 6 位代码'); return; }
+    var res = State.snap.filter(function (r) { return r.name && r.name.indexOf(v) >= 0; }).slice(0, 30);
+    if (!res.length) { toast('没找到「' + v + '」相关的股票'); return; }
+    var h = '<h2><span>搜索「' + esc(v) + '」<span class="muted small"> ' + res.length + ' 只</span></span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2><div class="list">';
+    res.forEach(function (r) {
+      var inW = State.watch.indexOf(r.code) >= 0;
+      h += '<div class="item"><div class="mid" onclick="App.openStock(\'' + r.code + '\')"><div class="nm">' + esc(r.name) + '</div><div class="cd">' + r.code + (r.industry ? ' · ' + esc(r.industry) : '') + '</div></div><div class="rt"><div class="px">' + fmt.num(r.price) + '</div><div class="pc ' + cls(r.pct) + '">' + fmt.pctRaw(r.pct) + '</div></div><button class="btn sm ' + (inW ? '' : 'gold') + '" onclick="App.toggleWatch(\'' + r.code + '\');App.searchAgain()">' + (inW ? '已自选' : '+ 自选') + '</button></div>';
+    });
+    h += '</div>';
+    State.searchTerm = v; openSheet(h);
+  }
+  function searchAgain() { var v = State.searchTerm; if (!v) return; var el = $('#watchInput'); if (el) el.value = v; searchStock(); }
   function toggleWatch(code) {
     var i = State.watch.indexOf(code);
     if (i >= 0) { State.watch.splice(i, 1); toast('已移出自选'); } else { State.watch.push(code); toast('已加入自选'); }
@@ -286,11 +319,13 @@
       var last = closes.length - 1;
       var inWatch = State.watch.indexOf(code) >= 0;
       var pe = row.pe != null ? row.pe : null;
+      var mom60 = row.mom60;
+      if (mom60 == null && closes.length > 61) mom60 = closes[last] / closes[last - 60] - 1;
       var html = '<h2><span>' + esc(q.name) + ' <span class="muted small">' + code + '</span></span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
       html += '<div class="row between"><div><div style="font-size:26px;font-weight:800" class="' + cls(q.pct) + '">' + fmt.num(q.price) + '</div><div class="' + cls(q.pct) + '" style="font-weight:600">' + fmt.pctRaw(q.pct) + (q.chg != null ? '　' + (q.chg > 0 ? '+' : '') + fmt.num(q.chg) : '') + '</div></div><div class="small muted" style="text-align:right">今开 ' + fmt.num(q.open) + '<br>最高 ' + fmt.num(q.high) + '　最低 ' + fmt.num(q.low) + '</div></div>';
       html += '<canvas id="stkChart" class="chart mini" style="margin-top:8px"></canvas>';
       if (bars.length) {
-        html += '<div class="grid4" style="margin-top:8px"><div class="stat"><div class="k">MA5</div><div class="v sm">' + fmt.num(ma5[last]) + '</div></div><div class="stat"><div class="k">MA20</div><div class="v sm">' + fmt.num(ma20[last]) + '</div></div><div class="stat"><div class="k">MA60</div><div class="v sm">' + fmt.num(ma60[last]) + '</div></div><div class="stat"><div class="k">60日涨幅</div><div class="v sm ' + cls(row.mom60) + '">' + fmt.pctRaw(row.mom60) + '</div></div></div>';
+        html += '<div class="grid4" style="margin-top:8px"><div class="stat"><div class="k">MA5</div><div class="v sm">' + fmt.num(ma5[last]) + '</div></div><div class="stat"><div class="k">MA20</div><div class="v sm">' + fmt.num(ma20[last]) + '</div></div><div class="stat"><div class="k">MA60</div><div class="v sm">' + fmt.num(ma60[last]) + '</div></div><div class="stat"><div class="k">60日涨幅</div><div class="v sm ' + cls(mom60) + '">' + fmt.pctRaw(mom60) + '</div></div></div>';
       }
       html += '<div class="grid3" style="margin-top:8px"><div class="stat"><div class="k">换手率</div><div class="v sm">' + (q.turnover != null ? fmt.num(q.turnover) + '%' : '--') + '</div></div><div class="stat"><div class="k">量比</div><div class="v sm">' + fmt.num(q.volRatio) + '</div></div><div class="stat"><div class="k">市盈率(动)</div><div class="v sm">' + fmt.num(pe) + '</div></div></div>';
       html += '<div class="row" style="margin-top:12px;flex-wrap:wrap"><button class="btn sm" onclick="App.toggleWatch(\'' + code + '\');App.openStock(\'' + code + '\')">' + (inWatch ? '移出自选' : '加自选') + '</button><button class="btn sm red" onclick="App.openTrade(\'' + code + '\',\'buy\')">模拟买入</button><button class="btn sm green" onclick="App.openTrade(\'' + code + '\',\'sell\')">模拟卖出</button><button class="btn sm blue" onclick="App.aiAsk(\'请结合技术面和基本面，分析 ' + code + ' ' + esc(q.name) + ' 当前处于什么状态，风险和关注点是什么？\')">AI 诊断</button></div>';
@@ -299,11 +334,17 @@
       var cv = $('#stkChart');
       if (cv && closes.length) drawLines(cv, [{ values: closes, color: '#f0b90b', fill: true }, { values: ma20, color: '#8a95a8', width: 1.2 }], { labels: bars.map(function (b) { return b.d; }) });
       // 缓存给 AI 用
-      State.lastStock = { code: code, name: q.name, price: q.price, pct: q.pct, mom60: row.mom60, pe: pe, pb: row.pb, ma5: ma5[last], ma20: ma20[last], ma60: ma60[last], bars: bars.length };
+      State.lastStock = { code: code, name: q.name, price: q.price, pct: q.pct, mom60: mom60, pe: pe, pb: row.pb, ma5: ma5[last], ma20: ma20[last], ma60: ma60[last], bars: bars.length, recent: bars.slice(-20).map(function (b) { return b.c; }), recentFrom: bars.length ? bars[Math.max(0, bars.length - 20)].d : '' };
     }).catch(function (e) { openSheet('<h2>加载失败</h2><div class="muted">' + esc(e.message) + '</div><div class="row" style="margin-top:10px"><button class="btn" onclick="App.closeSheet()">关闭</button></div>'); });
   }
 
   /* ---------------- 页面：选股 ---------------- */
+  function timeLabel(ts) {
+    var d = new Date(ts);
+    var t = d.getHours() * 60 + d.getMinutes(), wk = d.getDay();
+    var open = wk >= 1 && wk <= 5 && ((t >= 570 && t <= 690) || (t >= 780 && t <= 900));
+    return todayStr() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + (open ? '（盘中）' : (wk >= 1 && wk <= 5 && t > 900 ? '（已收盘）' : '（非交易时段）'));
+  }
   function renderPick() {
     var s = State.sel, h = '';
     h += '<div class="card"><h3>选股策略</h3><div class="chips">';
@@ -311,26 +352,151 @@
     h += '</div><div class="note" style="margin-top:8px">' + C.PRESETS[s.preset].desc + '<br>筛选条件：' + C.PRESETS[s.preset].filters.join('、') + '</div>';
     h += '<div class="row between" style="margin-top:10px"><span class="small muted">取前</span><div class="chips">';
     [10, 20, 30].forEach(function (n) { h += '<button class="chip ' + (s.topN === n ? 'on' : '') + '" onclick="App.setTopN(' + n + ')">' + n + '</button>'; });
-    h += '</div><button class="btn gold sm" onclick="App.runPick()" ' + (s.loading ? 'disabled' : '') + '>' + (s.loading ? '加载中…' : '开始选股') + '</button></div>' + (s.loading ? '<div class="note" id="snapProg" style="margin-top:8px">正在加载全市场行情…</div>' : '') + '</div>';
+    h += '</div><button class="btn gold sm" onclick="App.runPick()" ' + (s.loading ? 'disabled' : '') + '>' + (s.loading ? '处理中…' : '开始选股') + '</button></div>' + (s.loading ? '<div class="note" id="snapProg" style="margin-top:8px">' + esc(s.prog || '正在加载全市场行情…') + '</div>' : '') + '</div>';
     if (s.result) {
       var r = s.result;
+      var srcName = r.source === 'sina' ? '新浪（东财限流备用）' : (r.source === 'sina+kline' ? '新浪候选 + 日K补算' : '东方财富');
       h += '<div class="card"><h3>' + r.presetName + ' · Top ' + r.list.length + ' <small>候选池 ' + r.poolSize + ' 只</small></h3>';
-      h += '<div class="note" style="margin-bottom:6px">评分 = 各因子横截面 z 分数 × 权重，仅供研究排序，不代表未来收益。数据源：' + (r.source === 'sina' ? '新浪（东财限流备用）' : '东方财富') + '</div>' + (r.note ? '<div class="disclaimer">' + esc(r.note) + '</div>' : '') + '<div class="list">';
+      h += '<div class="note" style="margin-bottom:6px">生成于 ' + esc(r.timeLabel || '') + ' · 数据源：' + srcName + '<br>评分 = 各因子横截面 z 分数 × 权重，仅供研究排序，不代表未来收益。</div>' + (r.note ? '<div class="disclaimer">' + esc(r.note) + '</div>' : '') + '<div class="list">';
       r.list.forEach(function (x, i) {
-        h += '<div class="item" onclick="App.openStock(\'' + x.code + '\')"><div class="rank ' + (i < 3 ? 'top' : '') + '">' + (i + 1) + '</div><div class="mid"><div class="nm">' + esc(x.name) + '<span class="tag">' + esc(x.industry || '--') + '</span><span class="tag gold">评分 ' + x.score.toFixed(2) + '</span></div><div class="cd">' + (r.source === 'sina' ? '今日 ' + fmt.pctRaw(x.pct, 1) + ' · 换手 ' + fmt.num(x.turnover, 2) + '% · 成交 ' + fmt.money(x.amount) + ' · PE ' + fmt.num(x.pe, 1) : '60日 ' + fmt.pctRaw(x.mom60, 1) + ' · 主力净占比 ' + (x.mainRatio != null ? fmt.pctRaw(x.mainRatio, 1) : '--') + ' · 量比 ' + fmt.num(x.volRatio, 1) + ' · PE ' + fmt.num(x.pe, 1)) + '</div></div><div class="rt"><div class="px">' + fmt.num(x.price) + '</div><div class="pc ' + cls(x.pct) + '">' + fmt.pctRaw(x.pct) + '</div></div></div>';
+        var det;
+        if (r.source === 'sina') det = '今日 ' + fmt.pctRaw(x.pct, 1) + ' · 换手 ' + fmt.num(x.turnover, 2) + '% · 成交 ' + fmt.money(x.amount) + ' · PE ' + fmt.num(x.pe, 1);
+        else det = '60日 ' + fmt.pctRaw(x.mom60, 1) + ' · 主力净占比 ' + (x.mainRatio != null ? fmt.pctRaw(x.mainRatio, 1) : '--') + ' · 量比 ' + fmt.num(x.volRatio, 1) + ' · PE ' + fmt.num(x.pe, 1);
+        h += '<div class="item" onclick="App.openStock(\'' + x.code + '\')"><div class="rank ' + (i < 3 ? 'top' : '') + '">' + (i + 1) + '</div><div class="mid"><div class="nm">' + esc(x.name) + '<span class="tag">' + esc(x.industry || '--') + '</span><span class="tag gold">评分 ' + x.score.toFixed(2) + '</span></div><div class="cd">' + det + '</div></div><div class="rt"><div class="px">' + fmt.num(x.price) + '</div><div class="pc ' + cls(x.pct) + '">' + fmt.pctRaw(x.pct) + '</div></div></div>';
       });
-      h += '</div><div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="btn sm blue" onclick="App.aiPick()">让 AI 解读这份名单</button><button class="btn sm" onclick="App.runPick()">刷新重算</button></div></div>';
+      h += '</div><div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="btn sm blue" onclick="App.aiPick()">让 AI 解读这份名单</button><button class="btn sm" onclick="App.runPick()">刷新重算</button><button class="btn sm" onclick="App.runPortfolio()" ' + (State.pf && State.pf.loading ? 'disabled' : '') + '>' + (State.pf && State.pf.loading ? '组合回测中…' : '回测这 ' + r.list.length + ' 只等权组合(3年)') + '</button></div></div>';
+      if (State.pf && State.pf.run) {
+        var pf = State.pf.run, pm = pf.metrics;
+        h += '<div class="card"><h3>等权组合回测 <small>' + (pm ? pm.startDate + ' ~ ' + pm.endDate : '') + '</small></h3>' + metricCards(pm);
+        h += '<canvas id="pfChart" class="chart" style="margin-top:10px"></canvas><div class="row between small muted" style="margin-top:2px"><span><span style="color:#f0b90b">━</span> 组合（每20日再平衡）</span><span><span style="color:#8a95a8">━</span> 沪深300ETF</span></div>';
+        h += '<div class="note" style="margin-top:6px">把上面这份「当前名单」等权持有、每 20 个交易日再平衡的历史表现（含费用、涨跌停/停牌限制）。⚠️ 名单是今天选出来的，用今天的名单回看过去有幸存者偏差，只能当参考，不等于策略历史回测。</div></div>';
+      }
     }
-    h += '<div class="disclaimer">选股结果基于公开行情的横截面打分，未考虑停牌、涨跌停与冲击成本；模拟盘才是检验场。</div>';
+    var hist = s.hist || (s.hist = store.get('pickHist', []));
+    h += '<div class="card"><h3>选股留档 <small>' + hist.length + ' 条 · 用来验证方法</small></h3>';
+    if (!hist.length) h += '<div class="note">每次「开始选股」会自动把名单存下来，过几天点开看它们后来涨跌，用来检验这套方法有没有效。</div>';
+    hist.slice(0, 12).forEach(function (it) {
+      h += '<div class="item" onclick="App.openPickHist(\'' + it.id + '\')"><div class="mid"><div class="nm">' + esc(it.presetName) + ' <span class="cd">' + esc(it.t) + '</span></div><div class="cd">Top ' + it.rows.length + ' · ' + (it.source === 'sina' ? '新浪备用源' : (it.source === 'sina+kline' ? '新浪+日K补算' : '东财')) + ' · 候选池 ' + it.poolSize + ' 只</div></div><div class="rt"><span class="small muted">查看 →</span></div></div>';
+    });
+    h += '</div>';
+    h += '<div class="disclaimer">选股结果基于公开行情的横截面打分；回测已计涨跌停/停牌限制与交易成本，仍未考虑冲击成本与流动性；模拟盘才是检验场。</div>';
     $('#view').innerHTML = h;
+    if (State.pf && State.pf.run && State.pf.run.metrics) drawPfChart(State.pf.run);
+  }
+  function drawPfChart(run) {
+    var eq = run.equity.slice(run.warmup), first = eq[0].v;
+    var strat = eq.map(function (e) { return e.v / first * 100; });
+    var bench = run.bench.map(function (e) { return e.v / run.bench[0].v * 100; });
+    drawLines($('#pfChart'), [{ values: bench, color: '#8a95a8', width: 1.2 }, { values: strat, color: '#f0b90b', fill: true }], { labels: eq.map(function (e) { return e.d; }) });
+  }
+  function klineUrl(code) {
+    var y = new Date(); y.setFullYear(y.getFullYear() - 3);
+    var beg = y.getFullYear() + pad(y.getMonth() + 1) + pad(y.getDate());
+    return 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + secid(code) + '&klt=101&fqt=1&beg=' + beg + '&end=20500101&lmt=100000&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56,f57';
+  }
+  function httpGetBatch(urls) {
+    if (window.Q && window.Q.httpGetBatch) { try { return Promise.resolve(JSON.parse(window.Q.httpGetBatch(JSON.stringify(urls))) || []); } catch (e) { return Promise.resolve([]); } }
+    return Promise.all(urls.map(function (u) { return httpGet(u).catch(function () { return null; }); }));
+  }
+  function parseKline(t) {
+    if (!t) return [];
+    try { var j = JSON.parse(t); var ks = (j.data && j.data.klines) || []; return ks.map(function (s) { var a = s.split(','); return { d: a[0], o: num(a[1]), c: num(a[2]), h: num(a[3]), l: num(a[4]), v: num(a[5]) }; }).filter(function (b) { return b.o > 0 && b.c > 0; }); } catch (e) { return []; }
+  }
+  function enrichCandidates(cands, preset, topN, basePool) {
+    return httpGetBatch(cands.map(function (x) { return klineUrl(x.code); })).then(function (texts) {
+      var aug = [];
+      cands.forEach(function (x, i) {
+        var bars = parseKline(texts[i]); if (bars.length < 61) return;
+        var cl = bars.map(function (b) { return b.c; });
+        x.mom60 = cl[cl.length - 1] / cl[cl.length - 61] - 1;
+        var v5 = 0, v20 = 0; for (var k = bars.length - 5; k < bars.length; k++) v5 += bars[k].v || 0; for (var k2 = bars.length - 25; k2 < bars.length - 5; k2++) v20 += bars[k2].v || 0;
+        x.volRatio = v20 > 0 ? (v5 / 5) / (v20 / 20) : null;
+        aug.push(x);
+      });
+      if (aug.length < 5) return null;
+      var res = C.selectStocks(aug, preset, topN, todayStr());
+      res.source = 'sina+kline'; res.presetName = C.PRESETS[preset].name + '（日K补算版）'; res.poolSize = aug.length;
+      res.note = '东财全市场快照被限流：先用新浪快照（今日涨幅/换手/成交额）粗筛出 ' + cands.length + ' 只，再用日K补算真实 60 日涨幅和量比（5日均量/20日均量）后重新打分；仍缺主力净流入与年初至今，候选池 ' + basePool + ' 只。';
+      return res;
+    });
+  }
+  function savePickHistory() {
+    var r = State.sel.result; if (!r || !r.list.length) return;
+    var hist = State.sel.hist || (State.sel.hist = store.get('pickHist', []));
+    var id = todayStr() + '_' + r.preset;
+    var rec = { id: id, d: todayStr(), t: r.timeLabel, preset: r.preset, presetName: r.presetName, source: r.source, poolSize: r.poolSize, rows: r.list.map(function (x) { return { code: x.code, name: x.name, price: x.price, pct: x.pct, score: +x.score.toFixed(2), mom60: x.mom60 }; }) };
+    var idx = hist.findIndex(function (h) { return h.id === id; });
+    if (idx >= 0) hist.splice(idx, 1);
+    hist.unshift(rec);
+    if (hist.length > 90) hist.length = 90;
+    store.set('pickHist', hist);
+  }
+  function openPickHist(id) {
+    var hist = State.sel.hist || (State.sel.hist = store.get('pickHist', []));
+    var it = hist.filter(function (h) { return h.id === id; })[0]; if (!it) return;
+    openSheet('<div class="empty"><span class="spinner"></span> 获取现价…</div>');
+    API.quotes(it.rows.map(function (x) { return x.code; })).then(function (m) {
+      var sum = 0, n = 0, h = '<h2><span>' + esc(it.presetName) + ' <span class="muted small">' + esc(it.t) + '</span></span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
+      h += '<div class="list">';
+      it.rows.forEach(function (x, i) {
+        var q = m[x.code]; var cur = q && q.price > 0 ? q.price : null;
+        var ret = cur != null && x.price > 0 ? cur / x.price - 1 : null;
+        if (ret != null) { sum += ret; n++; }
+        h += '<div class="item" onclick="App.openStock(\'' + x.code + '\')"><div class="rank ' + (i < 3 ? 'top' : '') + '">' + (i + 1) + '</div><div class="mid"><div class="nm">' + esc(x.name) + '</div><div class="cd">' + x.code + ' · 记录价 ' + fmt.num(x.price) + ' · 当时评分 ' + x.score.toFixed(2) + '</div></div><div class="rt"><div class="px">' + (cur != null ? fmt.num(cur) : '--') + '</div><div class="pc ' + cls(ret) + '">' + (ret != null ? fmt.pct(ret) : '--') + '</div></div></div>';
+      });
+      h += '</div>';
+      h += '<div class="card" style="margin-top:10px"><b>记录日至今：</b>' + (n ? '平均 <span class="' + cls(sum / n) + '">' + fmt.pct(sum / n) + '</span>（' + n + ' 只有效）' : '现价缺失') + '<div class="note" style="margin-top:4px">记录价是选股当时的快照价，现价是此刻最新价；这里只做方法验证，不构成建议。</div></div>';
+      h += '<div class="row"><button class="btn block" onclick="App.delPickHist(\'' + id + '\')">删除这条记录</button></div>';
+      openSheet(h);
+    }).catch(function (e) { openSheet('<h2>加载失败</h2><div class="muted">' + esc(e.message) + '</div>'); });
+  }
+  function delPickHist(id) {
+    var hist = State.sel.hist || (State.sel.hist = store.get('pickHist', []));
+    State.sel.hist = hist.filter(function (h) { return h.id !== id; });
+    store.set('pickHist', State.sel.hist); closeSheet(); renderPick(); toast('已删除');
+  }
+  function runPortfolio() {
+    var r = State.sel.result; if (!r || !r.list.length) return;
+    if (State.pf && State.pf.loading) return;
+    State.pf = { loading: true, run: null }; renderPick();
+    var codes = r.list.map(function (x) { return x.code; });
+    var urls = codes.map(klineUrl).concat([klineUrl('510300')]);
+    httpGetBatch(urls).then(function (texts) {
+      var list = []; codes.forEach(function (c, i) { var bars = parseKline(texts[i]); if (bars.length > 200) list.push({ code: c, name: (r.list[i] || {}).name || c, bars: bars }); });
+      var benchBars = parseKline(texts[codes.length]);
+      if (list.length < 3) throw new Error('能取到足够历史的股票太少（' + list.length + ' 只）');
+      var out = C.rotationBacktest(list, { equal: true, rebal: 20, lookback: 1, ma: 0, priceLimit: 0.095 });
+      var w = out.warmup, eq = out.equity.slice(w);
+      var cmap = {}; benchBars.forEach(function (b) { cmap[b.d] = b.c; });
+      var bench = eq.map(function (e) { return cmap[e.d] != null ? { d: e.d, v: cmap[e.d] } : null; }).filter(Boolean);
+      out.warmup = w;
+      out.bench = bench;
+      out.metrics = C.computeMetrics(eq, out.trades.filter(function (t) { return t.d >= eq[0].d; }), bench);
+      State.pf = { loading: false, run: out }; renderPick();
+    }).catch(function (e) { State.pf = { loading: false, run: null }; renderPick(); toast('组合回测失败：' + e.message); });
   }
   function runPick() {
     if (State.sel.loading) return;
-    State.sel.loading = true; renderPick();
+    State.sel.loading = true; State.sel.prog = '正在加载全市场行情…'; renderPick();
     loadSnapshot(true).then(function (rows) {
-      State.sel.result = C.selectStocks(rows, State.sel.preset, State.sel.topN, todayStr());
-      State.sel.loading = false; setStamp(); renderPick();
-      if (!State.sel.result.list.length) toast('当前条件下没有股票，试试换策略');
+      var preset = State.sel.preset, topN = State.sel.topN;
+      var res = C.selectStocks(rows, preset, preset === 'value' ? topN : 60, todayStr());
+      res.timeLabel = timeLabel(Date.now());
+      var finish = function (finalRes) {
+        finalRes.timeLabel = finalRes.timeLabel || res.timeLabel;
+        State.sel.result = finalRes; State.sel.loading = false; State.pf = { loading: false, run: null };
+        savePickHistory(); setStamp(); renderPick();
+        if (!finalRes.list.length) toast('当前条件下没有股票，试试换策略');
+      };
+      if (res.source === 'sina' && preset !== 'value' && res.list.length) {
+        State.sel.prog = '东财快照被限流，正在用日K补算 ' + res.list.length + ' 只候选的 60 日涨幅/量比…'; renderPick();
+        return enrichCandidates(res.list, preset, topN, res.poolSize).then(function (r2) {
+          if (r2 && r2.list.length) { r2.timeLabel = res.timeLabel; finish(r2); }
+          else { res.list = res.list.slice(0, topN); res.presetName = res.presetName; finish(res); }
+        }).catch(function () { res.list = res.list.slice(0, topN); finish(res); });
+      }
+      if (res.source === 'eastmoney') res.list = res.list.slice(0, topN);
+      finish(res);
     }).catch(function (e) { State.sel.loading = false; renderPick(); toast('选股失败：' + e.message); });
   }
 
@@ -363,7 +529,7 @@
         var r = s.run, m = r.metrics;
         h += '<div class="card"><h3>' + esc(s.name) + ' <small>' + r.bars + ' 根日K · ' + (m ? m.startDate + ' ~ ' + m.endDate : '') + '</small></h3>' + metricCards(m);
         h += '<canvas id="eqChart" class="chart" style="margin-top:10px"></canvas><div class="row between small muted" style="margin-top:2px"><span><span style="color:#f0b90b">━</span> 策略净值</span><span><span style="color:#8a95a8">━</span> 买入持有</span></div>';
-        h += '<div class="note" style="margin-top:6px">按次日开盘价成交，含佣金万2.5（最低5元）、卖出印花税0.05%' + (r.fund ? '（ETF免印花税）' : '') + '、滑点0.1%。</div>';
+        h += '<div class="note" style="margin-top:6px">按次日开盘价成交，含佣金万2.5（最低5元）、卖出印花税0.05%' + (r.fund ? '（ETF免印花税）' : '') + '、滑点0.1%；开盘涨停不买、开盘跌停不卖（顺延到下一日再试）、停牌日不成交' + (r.blockedDays ? '（本次被涨跌停拦截 ' + r.blockedDays + ' 次）' : '') + '。</div>';
         h += tradesHtml(r.trades.slice(-12).reverse());
         h += '<div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="btn sm blue" onclick="App.aiStrat()">让 AI 点评这次回测</button></div></div>';
       }
@@ -378,7 +544,7 @@
         var rr = s.rotRun, rm = rr.metrics;
         h += '<div class="card"><h3>轮动结果 <small>' + (rm ? rm.startDate + ' ~ ' + rm.endDate : '') + '</small></h3>' + metricCards(rm);
         h += '<canvas id="eqChart" class="chart" style="margin-top:10px"></canvas><div class="row between small muted" style="margin-top:2px"><span><span style="color:#f0b90b">━</span> 策略净值</span><span><span style="color:#8a95a8">━</span> 沪深300ETF 买入持有</span></div>';
-        h += '<div class="note" style="margin-top:6px">含佣金万2.5（最低5元）、滑点0.1%，ETF 不收印花税；结果已剔除前 ' + rr.warmup + ' 根建仓预热期。</div>';
+        h += '<div class="note" style="margin-top:6px">含佣金万2.5（最低5元）、滑点0.1%，ETF 不收印花税；开盘涨停不买、跌停不卖、停牌不成交（本次拦截 ' + rr.blockedDays + ' 次）；结果已剔除前 ' + rr.warmup + ' 根建仓预热期。</div>';
         if (rr.open && rr.open.length) h += '<div class="note" style="margin-top:6px">期末参考持仓：' + rr.open.map(function (o) { return esc(o.name) + ' ' + o.qty + '份'; }).join('、') + '</div>';
         h += tradesHtml(rr.trades.slice(-12).reverse());
         h += '<div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="btn sm blue" onclick="App.aiRot()">让 AI 点评这次轮动</button></div></div>';
@@ -453,10 +619,13 @@
   }
 
   /* ---------------- 页面：模拟盘 ---------------- */
+  function isWeekday(d) { var w = d.getDay(); return w >= 1 && w <= 5; }
+  function marketOpenNow() { var d = new Date(); if (!isWeekday(d)) return false; var t = d.getHours() * 60 + d.getMinutes(); return (t >= 570 && t <= 690) || (t >= 780 && t <= 900); }
+  function addDaysStr(ds, n) { var d = new Date(ds + 'T12:00:00'); d.setDate(d.getDate() + n); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
   function loadPaper() {
     var p = State.paper; if (!p) return null;
-    var t = todayStr();
-    p.positions.forEach(function (pos) { if (pos.availDate !== t) { pos.avail = pos.qty; pos.availDate = t; } });
+    var t = todayStr(), canUnlock = isWeekday(new Date()); // 周末不解锁（法定节假日未含，近似）
+    p.positions.forEach(function (pos) { if (pos.availDate !== t && canUnlock) { pos.avail = pos.qty; pos.availDate = t; } });
     return p;
   }
   function savePaper() { store.set('paper', State.paper); }
@@ -464,6 +633,14 @@
   function recordEquity() {
     var p = State.paper; if (!p) return;
     var v = paperTotal(p), t = todayStr(), hist = p.equityHist || (p.equityHist = []);
+    if (hist.length) {
+      var last = hist[hist.length - 1];
+      if (last.d < t) {
+        // 补齐中间缺失的工作日（沿用上一日净值），曲线按交易日连续
+        var cur = last.d, guard = 0;
+        while (guard++ < 60) { cur = addDaysStr(cur, 1); if (cur >= t) break; if (isWeekday(new Date(cur + 'T12:00:00'))) hist.push({ d: cur, v: last.v }); }
+      }
+    }
     if (hist.length && hist[hist.length - 1].d === t) hist[hist.length - 1].v = v; else hist.push({ d: t, v: v });
     if (hist.length > 600) hist.splice(0, hist.length - 600);
   }
@@ -476,14 +653,16 @@
     }
     var total = paperTotal(p), ret = total / p.initCash - 1;
     var hist = p.equityHist || [];
-    var prev = null; for (var i = hist.length - 1; i >= 0; i--) { if (hist[i].d !== todayStr()) { prev = hist[i].v; break; } }
-    if (prev == null) prev = p.initCash;
-    var todayPnl = total - prev;
+    // 今日盈亏 = Σ 持仓数量 ×（最新价 − 昨收），现金不产生盈亏
+    var todayPnl = 0;
+    p.positions.forEach(function (pos) { if (pos.last && pos.prevClose > 0) todayPnl += (pos.last - pos.prevClose) * pos.qty; });
+    var fees = 0; p.trades.forEach(function (t) { fees += t.fee || 0; });
     var mv = total - p.cash, posPct = total > 0 ? mv / total : 0;
     h += '<div class="card"><h3>模拟账户 <small>创建于 ' + p.created + '</small></h3>';
     h += '<div class="muted small">总资产（元）</div><div style="font-size:30px;font-weight:800" class="' + cls(ret) + '">' + fmt.yuan(total) + '</div>';
-    h += '<div class="row" style="margin-top:4px"><span class="' + cls(ret) + '" style="font-weight:600">' + fmt.pct(ret) + '　' + (total - p.initCash >= 0 ? '+' : '') + fmt.yuan(total - p.initCash) + '</span><span class="muted small">今日 <span class="' + cls(todayPnl) + '">' + (todayPnl >= 0 ? '+' : '') + fmt.yuan(todayPnl) + '</span></span></div>';
+    h += '<div class="row" style="margin-top:4px"><span class="' + cls(ret) + '" style="font-weight:600">' + fmt.pct(ret) + '　' + (total - p.initCash >= 0 ? '+' : '') + fmt.yuan(total - p.initCash) + '</span><span class="muted small">今日 <span class="' + cls(todayPnl) + '">' + (todayPnl >= 0 ? '+' : '') + fmt.yuan(todayPnl) + '</span>（较昨收）</span></div>';
     h += '<div class="grid3" style="margin-top:10px"><div class="stat"><div class="k">可用现金</div><div class="v sm">' + fmt.yuan(p.cash, 0) + '</div></div><div class="stat"><div class="k">持仓市值</div><div class="v sm">' + fmt.yuan(mv, 0) + '</div></div><div class="stat"><div class="k">仓位</div><div class="v sm">' + (posPct * 100).toFixed(1) + '%</div></div></div>';
+    h += '<div class="grid3" style="margin-top:8px"><div class="stat"><div class="k">已实现盈亏（卖出累计）</div><div class="v sm ' + cls(p.realized || 0) + '">' + (p.realized ? (p.realized > 0 ? '+' : '') + fmt.num(p.realized, 0) : '0') + '</div></div><div class="stat"><div class="k">累计手续费</div><div class="v sm">' + fmt.num(fees, 0) + '</div></div><div class="stat"><div class="k">成交笔数</div><div class="v sm">' + p.trades.length + '</div></div></div>';
     h += '<div class="row" style="margin-top:10px"><button class="btn gold sm" onclick="App.openTrade(\'\',\'buy\')">买入</button><button class="btn sm" onclick="App.refreshPaper(true)">刷新行情</button><button class="btn sm" onclick="App.paperConfirmReset()">重置账户</button></div></div>';
     if (hist.length >= 2) { h += '<div class="card"><h3>净值曲线 <small>' + hist.length + ' 个交易日</small></h3><canvas id="paperChart" class="chart"></canvas></div>'; }
     h += '<div class="card"><h3>持仓 <small>' + p.positions.length + ' 只</small></h3>';
@@ -522,7 +701,8 @@
     var codes = p.positions.map(function (x) { return x.code; });
     if (!codes.length) { recordEquity(); if (manual) { savePaper(); renderPaper(); toast('已刷新'); } return Promise.resolve(); }
     return API.quotes(codes).then(function (m) {
-      p.positions.forEach(function (pos) { var q = m[pos.code]; if (q && q.price > 0) { pos.last = q.price; pos.lastPct = q.pct; pos.lastAt = nowTime(); } });
+      Object.assign(State.quotes, m);
+      p.positions.forEach(function (pos) { var q = m[pos.code]; if (q && q.price > 0) { pos.last = q.price; pos.lastPct = q.pct; pos.prevClose = q.prevClose; pos.lastAt = nowTime(); } });
       recordEquity(); savePaper(); if (State.tab === 'paper') renderPaper(); if (manual) toast('行情已刷新');
     }).catch(function (e) { if (manual) toast('刷新失败：' + e.message); });
   }
@@ -546,18 +726,20 @@
   function renderTradeSheet() {
     var p = State.paper, t = State.trade; if (!t) return;
     var side = t.side, isBuy = side === 'buy', q = t.quote;
+    var isOpen = marketOpenNow();
     var pos = isBuy ? null : p.positions.filter(function (x) { return x.code === t.code; })[0];
     var h = '<h2><span>' + (isBuy ? '模拟买入' : '模拟卖出') + '</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
     if (!t.code) {
       h += '<div class="field"><label>股票/ETF 代码</label><input id="tCode" type="number" inputmode="numeric" placeholder="6位代码，如 600519" value=""></div><button class="btn gold block" onclick="App.lookupTrade()">查询行情</button>';
       openSheet(h); return;
     }
-    h += '<div class="row between"><div><div style="font-size:17px;font-weight:700">' + esc(q.name) + ' <span class="muted small">' + t.code + '</span></div><div class="muted small">现价 <span class="' + cls(q.pct) + '" style="font-size:18px;font-weight:700">' + fmt.num(q.price) + '</span> <span class="' + cls(q.pct) + '">' + fmt.pctRaw(q.pct) + '</span></div></div><button class="btn sm" onclick="App.relookupTrade()">换代码</button></div>';
+    h += '<div class="row between"><div><div style="font-size:17px;font-weight:700">' + esc(q.name) + ' <span class="muted small">' + t.code + '</span></div><div class="muted small">' + (isOpen ? '现价' : '最新价（非交易时段）') + ' <span class="' + cls(q.pct) + '" style="font-size:18px;font-weight:700">' + fmt.num(q.price) + '</span> <span class="' + cls(q.pct) + '">' + fmt.pctRaw(q.pct) + '</span></div></div><button class="btn sm" onclick="App.relookupTrade()">换代码</button></div>';
     if (pos) h += '<div class="note" style="margin-top:6px">当前持仓 ' + pos.qty + ' 股，可卖 ' + pos.avail + ' 股，成本 ' + fmt.num(pos.cost, 3) + '</div>';
     else if (!isBuy) h += '<div class="note" style="margin-top:6px">你当前没有这只股票的持仓。</div>';
     h += '<div class="field" style="margin-top:10px"><label>数量（股，100 的整数倍）</label><input id="tQty" type="number" inputmode="numeric" placeholder="如 100" oninput="App.tradeQtyInput(this.value)"></div>';
     h += '<div class="chips" style="margin-bottom:10px"><button class="chip" onclick="App.tradeQuick(0.25)">1/4</button><button class="chip" onclick="App.tradeQuick(0.33)">1/3</button><button class="chip" onclick="App.tradeQuick(0.5)">1/2</button><button class="chip" onclick="App.tradeQuick(1)">全部</button></div>';
     h += '<div class="note" id="tEst">输入数量后显示预估金额与费用</div>';
+    h += '<div class="note" style="color:#c9a227;margin-top:4px">' + (isOpen ? '交易时段内：按最新价模拟成交（仍是模拟，不保证真实可成交）。' : '当前非交易时段：将按最近收盘价模拟成交，仅供估算。') + '</div>';
     h += '<div class="row" style="margin-top:12px"><button class="btn block" onclick="App.closeSheet()">取消</button><button class="btn ' + (isBuy ? 'red' : 'green') + ' block" onclick="App.confirmTrade()">' + (isBuy ? '确认买入' : '确认卖出') + '</button></div>';
     openSheet(h);
     if (t.qty) { var el = $('#tQty'); if (el) el.value = t.qty; updateTradeEst(); }
@@ -587,7 +769,7 @@
       p.cash -= amt + fee;
       var pos = p.positions.filter(function (x) { return x.code === t.code; })[0];
       if (pos) { var newQty = pos.qty + qty; pos.cost = (pos.cost * pos.qty + amt + fee) / newQty; pos.qty = newQty; pos.last = price; }
-      else p.positions.push({ code: t.code, name: q.name, qty: qty, cost: (amt + fee) / qty, avail: 0, availDate: todayStr(), last: price });
+      else p.positions.push({ code: t.code, name: q.name, qty: qty, cost: (amt + fee) / qty, avail: 0, availDate: todayStr(), last: price, prevClose: q.prevClose });
     } else {
       pos = p.positions.filter(function (x) { return x.code === t.code; })[0];
       if (!pos) { toast('没有持仓'); return; }
@@ -599,14 +781,15 @@
     p.trades.unshift({ t: nowTime(), code: t.code, name: q.name, side: t.side, price: price, qty: qty, amt: amt, fee: fee, pnl: pnl });
     if (p.trades.length > 300) p.trades.length = 300;
     recordEquity(); savePaper(); closeSheet(); renderPaper();
-    toast((t.side === 'buy' ? '买入 ' : '卖出 ') + q.name + ' ' + qty + ' 股 @ ' + fmt.num(price));
+    toast((t.side === 'buy' ? '买入 ' : '卖出 ') + q.name + ' ' + qty + ' 股 @ ' + fmt.num(price) + (marketOpenNow() ? '' : '（非交易时段·按收盘价模拟）'));
   }
 
   /* ---------------- 页面：AI ---------------- */
   function aiEndpoint() {
     var b = (State.ai.baseUrl || '').trim().replace(/\/+$/, '');
-    if (!/\/chat\/completions$/.test(b)) b += '/v1/chat/completions';
-    return b;
+    if (/\/chat\/completions$/.test(b)) return b;
+    if (/\/v\d+$/.test(b)) return b + '/chat/completions'; // https://api.deepseek.com/v1 → /v1/chat/completions
+    return b + '/v1/chat/completions';
   }
   function buildContext() {
     var parts = [], d = new Date();
@@ -629,7 +812,7 @@
       var rr = State.strat.rotRun, rm = rr.metrics;
       parts.push('【最近轮动回测】参数 ' + JSON.stringify(State.strat.rotParams) + '，区间 ' + rm.startDate + '~' + rm.endDate + '：总收益 ' + fmt.pct(rm.totalReturn, 1) + '，年化 ' + fmt.pct(rm.cagr, 1) + '，最大回撤 ' + fmt.pct(rm.mdd, 1) + '，夏普 ' + fmt.num(rm.sharpe) + '，成交 ' + rr.trades.length + ' 笔，期末持仓 ' + (rr.open || []).map(function (o) { return o.name; }).join('、') + '；基准 ' + fmt.pct(rm.benchReturn, 1));
     }
-    if (State.lastStock) { var ls = State.lastStock; parts.push('【刚刚查看的个股】' + ls.name + '(' + ls.code + ') 现价 ' + fmt.num(ls.price) + ' 今日' + fmt.pctRaw(ls.pct) + ' 60日' + fmt.pctRaw(ls.mom60, 1) + ' MA5 ' + fmt.num(ls.ma5) + ' MA20 ' + fmt.num(ls.ma20) + ' MA60 ' + fmt.num(ls.ma60) + ' PE ' + fmt.num(ls.pe, 1) + ' PB ' + fmt.num(ls.pb, 2)); }
+    if (State.lastStock) { var ls = State.lastStock; parts.push('【刚刚查看的个股】' + ls.name + '(' + ls.code + ') 现价 ' + fmt.num(ls.price) + ' 今日' + fmt.pctRaw(ls.pct) + ' 60日' + fmt.pctRaw(ls.mom60, 1) + ' MA5 ' + fmt.num(ls.ma5) + ' MA20 ' + fmt.num(ls.ma20) + ' MA60 ' + fmt.num(ls.ma60) + ' PE ' + fmt.num(ls.pe, 1) + ' PB ' + fmt.num(ls.pb, 2) + (ls.recent ? '；近20日收盘（自 ' + ls.recentFrom + '）：' + ls.recent.map(function (v) { return fmt.num(v, 2); }).join(' → ') : '')); }
     return parts.join('\n');
   }
   function callAI(msgs) {
@@ -651,13 +834,14 @@
       h += '<div class="field" style="margin-top:8px"><label>接口地址 Base URL</label><input id="aiBase" value="' + esc(ai.baseUrl) + '" placeholder="https://api.deepseek.com"></div>';
       h += '<div class="field"><label>模型名</label><input id="aiModel" value="' + esc(ai.model) + '" placeholder="deepseek-chat"></div>';
       h += '<div class="field"><label>API Key</label><input id="aiKey" type="password" value="' + esc(ai.apiKey) + '" placeholder="sk-..."></div>';
-      h += '<button class="btn gold block" onclick="App.saveAI()">保存并开始</button></div>';
+      h += '<button class="btn gold block" onclick="App.saveAI()">保存并开始</button><button class="btn block" style="margin-top:8px" onclick="App.testAI()">测试连接</button>';
+      h += '<div class="note" style="margin-top:8px">DeepSeek：地址填 https://api.deepseek.com 或 https://api.deepseek.com/v1 都行，模型 deepseek-chat。地址与 Key 只存在这台手机本地，不会进代码库。没有 Key 也可以只用行情/选股/回测/模拟盘。</div></div>';
     } else {
       h += '<div class="card" style="padding:8px 12px"><div class="row between"><span class="small muted">模型：' + esc(ai.model) + ' · ' + esc(ai.baseUrl.replace(/^https?:\/\//, '')) + '</span><span><button class="btn sm" onclick="App.openSettings()">修改</button> <button class="btn sm" onclick="App.clearChat()">清空</button></span></div></div>';
       h += '<div class="card" id="chatBox">';
       if (!State.chat.length) h += '<div class="note">问它任何关于选股、策略、模拟盘的问题。每次提问会自动附上 App 里最新的行情、选股名单、回测与模拟盘数据。</div>';
       State.chat.forEach(function (m) { h += '<div class="msg ' + m.role + '"><div class="bub">' + (m.role === 'assistant' ? mdLite(m.content) : esc(m.content)) + '</div></div>'; });
-      if (State.aiBusy) h += '<div class="msg assistant"><div class="bub"><span class="spinner"></span> 模型思考中…</div></div>';
+      if (State.aiBusy) h += '<div class="msg assistant"><div class="bub" id="streamBub">' + (State.aiStream ? mdLite(State.aiStream) : '<span class="spinner"></span> 模型思考中…') + '</div></div>';
       h += '</div>';
       h += '<div class="chips" style="margin-bottom:8px">';
       var quick = [['解读今日选股', '请解读今日选股名单：哪些值得重点跟踪，逻辑是什么，风险在哪？'], ['诊断模拟盘', '请诊断我的模拟盘：持仓结构、集中度、盈亏与纪律上有什么问题，下一步怎么改进？'], ['今天大盘怎么样', '请概括今天A股大盘和情绪面的情况，并说明对我策略的含义。'], ['怎么改进策略', '结合我最近的回测数据，说说这个策略的优点、隐患和可以检验的改进方向。']];
@@ -677,21 +861,51 @@
     toast('已保存'); renderAI();
   }
   function clearChat() { State.chat = []; store.set('chat', State.chat); renderAI(); }
+  function finishStream(err) {
+    var content = State.aiStream || '';
+    State.aiBusy = false; State.aiStream = ''; State.aiErr = '';
+    if (err && !content) content = '请求失败：' + err + '\n\n请检查 API 地址、Key、模型名与网络。';
+    else if (err) content = content + '\n\n（中断：' + err + '）';
+    if (content) { State.chat.push({ role: 'assistant', content: content, t: Date.now(), err: err ? true : undefined }); store.set('chat', State.chat); }
+    if (State.tab === 'ai') renderAI();
+  }
   function sendAI(text) {
     text = String(text || '').trim(); if (!text || State.aiBusy) return;
     if (!State.ai.apiKey) { toast('请先配置模型 API'); return; }
     State.chat.push({ role: 'user', content: text, t: Date.now() });
     if (State.chat.length > 60) State.chat = State.chat.slice(-60);
-    State.aiBusy = true; store.set('chat', State.chat); if (State.tab === 'ai') renderAI(); else { State.tab = 'ai'; renderTab(); }
+    State.aiBusy = true; State.aiStream = ''; State.aiT0 = Date.now(); store.set('chat', State.chat);
+    if (State.tab === 'ai') renderAI(); else { State.tab = 'ai'; renderTab(); }
     var msgs = [{ role: 'system', content: SYS_PROMPT + '\n\n以下是 App 里此刻的真实数据快照（只可据此分析，不要编造）：\n' + buildContext() }];
-    State.chat.slice(-8).forEach(function (m) { msgs.push({ role: m.role, content: m.content }); });
+    State.chat.slice(-8).forEach(function (m) { if (m.role === 'user' || m.role === 'assistant') msgs.push({ role: m.role, content: m.content }); });
+    var ai = State.ai, headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ai.apiKey };
+    if (window.Q && window.Q.httpPostStream) {
+      // 安卓桥接流式输出（SSE）：模型吐一个字，页面更新一次
+      window.__aiDelta = function (txt) {
+        State.aiStream += txt;
+        var el = document.querySelector('#streamBub');
+        if (el) { el.innerHTML = mdLite(State.aiStream); if (State.tab === 'ai') window.scrollTo(0, document.body.scrollHeight); }
+      };
+      window.__aiDone = function () { finishStream(null); };
+      window.__aiError = function (msg) { finishStream(msg || '请求失败'); };
+      try { Q.httpPostStream(aiEndpoint(), JSON.stringify(headers), JSON.stringify({ model: ai.model, messages: msgs, temperature: Number(ai.temp) || 0.4, stream: true })); }
+      catch (e) { finishStream(e.message); }
+      return;
+    }
     callAI(msgs).then(function (reply) {
-      State.aiBusy = false; State.chat.push({ role: 'assistant', content: reply, t: Date.now() }); store.set('chat', State.chat);
+      State.aiBusy = false; State.aiStream = ''; State.chat.push({ role: 'assistant', content: reply, t: Date.now() }); store.set('chat', State.chat);
       if (State.tab === 'ai') renderAI();
     }).catch(function (e) {
-      State.aiBusy = false; State.chat.push({ role: 'assistant', content: '请求失败：' + e.message + '\n\n请检查 API 地址、Key、模型名与网络。', t: Date.now(), err: true }); store.set('chat', State.chat);
+      State.aiBusy = false; State.aiStream = ''; State.chat.push({ role: 'assistant', content: '请求失败：' + e.message + '\n\n请检查 API 地址、Key、模型名与网络。', t: Date.now(), err: true }); store.set('chat', State.chat);
       if (State.tab === 'ai') renderAI();
     });
+  }
+  function testAI() {
+    var base = ($('#aiBase') || {}).value, model = ($('#aiModel') || {}).value, key = ($('#aiKey') || {}).value;
+    if (!base || !model || !key) { toast('三项都要填'); return; }
+    var old = State.ai; State.ai = { baseUrl: base.trim(), model: model.trim(), apiKey: key.trim(), temp: old.temp };
+    toast('正在测试连接…');
+    callAI([{ role: 'user', content: '只回复两个字：正常' }]).then(function (r) { toast('连接成功：' + String(r).slice(0, 20)); }).catch(function (e) { toast('连接失败：' + e.message); });
   }
   function aiAsk(text) { closeSheet(); State.tab = 'ai'; renderTab(); sendAI(text); }
   function aiPick() {
@@ -718,7 +932,7 @@
     h += '<div class="field"><label>AI 接口地址（OpenAI 兼容）</label><input id="aiBase" value="' + esc(ai.baseUrl) + '"></div>';
     h += '<div class="field"><label>模型名</label><input id="aiModel" value="' + esc(ai.model) + '"></div>';
     h += '<div class="field"><label>API Key（只存在本机）</label><input id="aiKey" type="password" value="' + esc(ai.apiKey) + '"></div>';
-    h += '<button class="btn gold block" onclick="App.saveAI();App.closeSheet()">保存</button>';
+    h += '<button class="btn gold block" onclick="App.saveAI();App.closeSheet()">保存</button><button class="btn block" style="margin-top:8px" onclick="App.saveAI();App.testAI()">保存并测试连接</button>';
     h += '<div class="note" style="margin-top:12px">行情：东方财富公开接口（push2 / push2his），仅只读行情，不含任何交易委托。<br>回测与模拟盘全部在本机计算，数据保存在手机本地，不上传。<br>版本 ' + (window.Q && Q.version ? Q.version() : 'web') + '<br>仅供个人量化研究与模拟训练，不构成投资建议。</div>';
     openSheet(h);
   }
@@ -744,12 +958,45 @@
     else if (State.tab === 'paper') refreshPaper(true);
     else if (State.tab === 'ai') { renderAI(); toast('已刷新最新数据快照'); }
   }
+  function onResume() {
+    if (document.visibilityState !== 'visible') return;
+    var now = Date.now(); if (now - (State.lastAuto || 0) < 20000) return; State.lastAuto = now;
+    if (State.tab === 'home') {
+      loadHome();
+      if (Date.now() - State.snapAt > 180000) loadSnapshot(true).then(function () { if (State.tab === 'home') renderHome(); }).catch(function () {});
+    } else if (State.tab === 'paper') refreshPaper(false);
+  }
+  function cmpVer(a, b) { var x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (var i = 0; i < 3; i++) { var d = (x[i] || 0) - (y[i] || 0); if (d) return d; } return 0; }
+  function openUrl(u) { if (window.Q && window.Q.openUrl) { try { window.Q.openUrl(u); return; } catch (e) {} } try { window.open(u, '_blank'); } catch (e2) {} }
+  function showUpdateBar() {
+    var bar = document.querySelector('#updateBar'); if (!bar || !State.update) return;
+    bar.style.display = 'flex';
+    bar.innerHTML = '<span>发现新版本 ' + esc(State.update.tag) + '</span><button class="btn sm gold" onclick="App.openUrl(\'' + State.update.url + '\')">下载新版</button><button class="icon-btn" style="width:26px" onclick="document.querySelector(\'#updateBar\').style.display=\'none\'">✕</button>';
+  }
+  function checkUpdate() {
+    var cur = (window.Q && window.Q.version) ? window.Q.version() : '';
+    if (!cur) return;
+    httpGet('https://api.github.com/repos/jimmy9311j/quant-self/releases/latest').then(function (t) {
+      var j; try { j = JSON.parse(t); } catch (e) { return; }
+      var tag = j && j.tag_name; if (!tag) return;
+      if (cmpVer(String(tag).replace(/^v/, ''), cur) > 0) {
+        var asset = (j.assets || []).filter(function (a) { return /\.apk$/.test(a.name || ''); })[0];
+        State.update = { tag: tag, url: asset ? asset.browser_download_url : j.html_url };
+        showUpdateBar();
+      }
+    }).catch(function () {});
+  }
   function init() {
     window.__state = State;
     State.paper = loadPaper();
+    State.pf = { loading: false, run: null };
+    State.sel.hist = store.get('pickHist', []);
     renderTab();
     $('#btnRefresh').onclick = refresh;
     $('#btnSettings').onclick = openSettings;
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', onResume);
+    setTimeout(checkUpdate, 1500);
   }
   window.onAndroidBack = function () {
     if ($('#mask').classList.contains('open')) { closeSheet(); return true; }
@@ -758,11 +1005,12 @@
   };
   window.App = {
     init: init, tab: tab, refresh: refresh, toast: toast, closeSheet: closeSheet, openSettings: openSettings,
-    openStock: openStock, toggleWatch: toggleWatch, addWatch: addWatch,
+    openStock: openStock, toggleWatch: toggleWatch, addWatch: addWatchCode, searchStock: searchStock, searchAgain: searchAgain, removeWatch: removeWatch,
     setPreset: function (k) { State.sel.preset = k; renderPick(); }, setTopN: function (n) { State.sel.topN = n; renderPick(); }, runPick: runPick, aiPick: aiPick,
+    openPickHist: openPickHist, delPickHist: delPickHist, runPortfolio: runPortfolio, openUrl: openUrl,
     stratMode: function (m) { State.strat.mode = m; renderStrat(); }, syncStratCode: syncStratCode, stratChanged: stratChanged, runSingle: runSingle, runRot: runRot, aiStrat: aiStrat, aiRot: aiRot,
     paperInit: paperInit, paperConfirmReset: paperConfirmReset, paperReset: paperReset, refreshPaper: refreshPaper, openTrade: openTrade, lookupTrade: lookupTrade, relookupTrade: relookupTrade, tradeQtyInput: tradeQtyInput, tradeQuick: tradeQuick, confirmTrade: confirmTrade,
-    saveAI: saveAI, clearChat: clearChat, aiSend: function () { var el = $('#aiInput'); var v = el ? el.value : ''; if (el) el.value = ''; sendAI(v); }, aiAsk: aiAsk,
+    saveAI: saveAI, testAI: testAI, clearChat: clearChat, aiSend: function () { var el = $('#aiInput'); var v = el ? el.value : ''; if (el) el.value = ''; sendAI(v); }, aiAsk: aiAsk,
     aiInput: function (el) { el.style.height = 'auto'; el.style.height = Math.min(120, el.scrollHeight) + 'px'; }
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();

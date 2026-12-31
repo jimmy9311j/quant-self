@@ -39,15 +39,23 @@
   /* ============ 回测（单标的，次日开盘成交，无未来函数） ============ */
   // bars: [{d,o,c,h,l,v}]  wantLong[i]: 第 i 日收盘后是否想持仓（true=持有）
   function backtest(bars, wantLong, opts) {
-    const o = Object.assign({ capital: 100000, commission: 0.00025, minComm: 5, stamp: 0.0005, slippage: 0.001, lot: 100, fund: false }, opts || {});
+    const o = Object.assign({ capital: 100000, commission: 0.00025, minComm: 5, stamp: 0.0005, slippage: 0.001, lot: 100, fund: false, priceLimit: 0.095 }, opts || {});
     let cash = o.capital, shares = 0, entry = null;
     const trades = [], equity = [];
+    let blockedDays = 0;
     for (let i = 0; i < bars.length; i++) {
       const b = bars[i];
       if (i > 0 && wantLong[i - 1] !== undefined && wantLong[i - 1] !== null) {
         const want = !!wantLong[i - 1];
         const px = b.o > 0 ? b.o : b.c;
-        if (want && shares === 0 && px > 0) {
+        const prev = bars[i - 1].c;
+        const suspended = !(b.v > 0) || !(b.c > 0);
+        const limitUp = prev > 0 && px >= prev * (1 + o.priceLimit);
+        const limitDown = prev > 0 && px <= prev * (1 - o.priceLimit);
+        if (suspended) { /* 停牌日不成交 */ }
+        else if (want && shares === 0 && limitUp) { blockedDays++; /* 开盘涨停买不进，次日再试 */ }
+        else if (!want && shares > 0 && limitDown) { blockedDays++; /* 开盘跌停卖不出，次日再试 */ }
+        else if (want && shares === 0 && px > 0) {
           const fill = px * (1 + o.slippage);
           let qty = Math.floor(cash / (fill * (1 + o.commission)) / o.lot) * o.lot;
           let fee = Math.max(o.minComm, qty * fill * o.commission);
@@ -68,7 +76,7 @@
       }
       equity.push({ d: b.d, v: cash + shares * b.c });
     }
-    return { equity: equity, trades: trades, openShares: shares, openEntry: entry };
+    return { equity: equity, trades: trades, openShares: shares, openEntry: entry, blockedDays: blockedDays };
   }
 
   function computeMetrics(equity, trades, bench) {
@@ -160,7 +168,7 @@
   /* ============ ETF 动量轮动（多标的） ============ */
   // list: [{code,name,bars:[{d,o,c}]}]  先按日期对齐（以最长历史的第一只为日历基准）
   function rotationBacktest(list, cfg) {
-    const c = Object.assign({ lookback: 20, hold: 2, ma: 200, rebal: 5, capital: 100000, commission: 0.00025, minComm: 5, slippage: 0.001 }, cfg || {});
+    const c = Object.assign({ lookback: 20, hold: 2, ma: 200, rebal: 5, capital: 100000, commission: 0.00025, minComm: 5, slippage: 0.001, priceLimit: 0.095, equal: false }, cfg || {});
     const dates = list[0].bars.map(b => b.d);
     const N = dates.length, M = list.length;
     const closes = [], opens = [];
@@ -179,14 +187,19 @@
       hold[k] -= qty;
       if (hold[k] <= 0) { delete hold[k]; delete cost[k]; delete openDay[k]; }
     }
-    const start = Math.max(c.lookback + 1, c.ma, 1);
+    const start = c.equal ? 5 : Math.max(c.lookback + 1, c.ma, 1);
+    let blockedDays = 0;
     for (let i = 0; i < N; i++) {
-      // 1) 执行前一日收盘定下的目标（今日开盘价）
+      // 1) 执行前一日收盘定下的目标（今日开盘价）；涨停买不进、跌停卖不出、停牌不成交 → 目标保留到下一日再试
       if (target !== null) {
+        let blocked = false;
         // 卖出不在目标里的
         for (const k in hold) {
           const o = opens[k][i];
-          if (o != null && target[k] === undefined) {
+          if (o == null) continue;
+          if (target[k] === undefined) {
+            const pc = closes[k][i - 1];
+            if (pc != null && o <= pc * (1 - c.priceLimit)) { blocked = true; blockedDays++; continue; }
             const fill = o * (1 - c.slippage), amt = hold[k] * fill, fee = Math.max(c.minComm, amt * c.commission);
             cash += amt - fee; sellTrade(k, i, hold[k], fill, fee);
           }
@@ -195,8 +208,10 @@
         let total = cash; for (const k in hold) { const o = opens[k][i]; if (o != null) total += hold[k] * o; }
         for (const k in target) {
           const o = opens[k][i]; if (o == null) continue;
+          const pc = closes[k][i - 1];
           const want = total * target[k], cur = (hold[k] || 0) * o;
           if (want - cur > total * 0.01) {
+            if (pc != null && o >= pc * (1 + c.priceLimit)) { blocked = true; blockedDays++; continue; }
             const fill = o * (1 + c.slippage);
             let qty = Math.floor((want - cur) / fill / 100) * 100;
             let fee = Math.max(c.minComm, qty * fill * c.commission);
@@ -208,26 +223,34 @@
               cash -= qty * fill + fee; hold[k] = newQty; trades.push({ d: dates[i], code: list[k].code, name: list[k].name, side: '买', price: fill, qty: qty, fee: fee });
             }
           } else if (cur - want > total * 0.02 && hold[k]) {
+            if (pc != null && o <= pc * (1 - c.priceLimit)) { blocked = true; blockedDays++; continue; }
             const fill = o * (1 - c.slippage);
             let qty = Math.min(hold[k], Math.floor((cur - want) / fill / 100) * 100);
             if (qty > 0) { const amt = qty * fill, fee = Math.max(c.minComm, amt * c.commission); cash += amt - fee; sellTrade(k, i, qty, fill, fee); }
           }
         }
-        target = null;
+        if (!blocked) target = null;
       }
       // 2) 收盘后决定下一期目标
-      if (i >= start && (i - lastReb >= c.rebal || lastReb < 0)) {
-        const scored = [];
-        for (let k = 0; k < M; k++) {
-          const ci = closes[k][i], past = closes[k][i - c.lookback];
-          if (ci == null || past == null) continue;
-          const mom = ci / past - 1;
-          if (c.ma > 0) { let s = 0, cnt = 0; for (let j = i - c.ma + 1; j <= i; j++) { const v = closes[k][j]; if (v != null) { s += v; cnt++; } } if (cnt < c.ma * 0.9) continue; const ma = s / cnt; if (ci <= ma) continue; }
-          if (mom > 0) scored.push({ k: k, mom: mom });
+      if (i >= start && target === null && (i - lastReb >= c.rebal || lastReb < 0)) {
+        const t = {};
+        if (c.equal) {
+          // 等权组合模式：全体成分等权持有（用于"选出的股票组合"历史回测）
+          const elig = []; for (let k = 0; k < M; k++) if (closes[k][i] != null) elig.push(k);
+          elig.forEach(k => { t[k] = 1 / elig.length; });
+        } else {
+          const scored = [];
+          for (let k = 0; k < M; k++) {
+            const ci = closes[k][i], past = closes[k][i - c.lookback];
+            if (ci == null || past == null) continue;
+            const mom = ci / past - 1;
+            if (c.ma > 0) { let s = 0, cnt = 0; for (let j = i - c.ma + 1; j <= i; j++) { const v = closes[k][j]; if (v != null) { s += v; cnt++; } } if (cnt < c.ma * 0.9) continue; const ma = s / cnt; if (ci <= ma) continue; }
+            if (mom > 0) scored.push({ k: k, mom: mom });
+          }
+          scored.sort((a, b) => b.mom - a.mom);
+          const top = scored.slice(0, c.hold);
+          top.forEach(s => { t[s.k] = 1 / top.length; });
         }
-        scored.sort((a, b) => b.mom - a.mom);
-        const t = {}; const top = scored.slice(0, c.hold);
-        top.forEach(s => { t[s.k] = 1 / top.length; });
         target = t; lastReb = i;
       }
       // 3) 记录净值
@@ -236,7 +259,7 @@
     }
     const bench = dates.map((d, i) => ({ d: d, v: closes[0][i] })).filter(x => x.v != null);
     const metrics = computeMetrics(equity.slice(start), trades.filter(t => t.d >= dates[start]), bench.slice(start));
-    return { equity: equity, trades: trades, metrics: metrics, bench: bench, open: Object.keys(hold).map(k => ({ code: list[k].code, name: list[k].name, qty: hold[k] })) };
+    return { equity: equity, trades: trades, metrics: metrics, bench: bench, blockedDays: blockedDays, open: Object.keys(hold).map(k => ({ code: list[k].code, name: list[k].name, qty: hold[k] })) };
   }
 
   /* ============ 选股打分 ============ */
@@ -282,7 +305,7 @@
           if ((today - d) / 86400000 < 120) return false;
         }
       }
-      if (preset === 'momentum') return (allowNoMom || r.mom60 != null) && r.price >= 2;
+      if (preset === 'momentum') return (allowNoMom || r.mom60 != null) && r.price >= 2 && r.amount >= 1e8;
       if (preset === 'value') return r.pe > 0 && r.pe < 40 && r.pb > 0 && r.pb < 6 && r.mktCap >= 8e9 && r.amount >= 5000e4;
       if (preset === 'balanced') return r.pe > 0 && r.pe < 60 && r.pb > 0 && r.pb < 10 && r.amount >= 8000e4;
       return true;

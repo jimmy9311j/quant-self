@@ -78,6 +78,7 @@ canvas.chart.mini{height:90px}
 #mask.open{display:flex}
 #sheet{width:100%;max-width:640px;max-height:88vh;overflow-y:auto;background:var(--bg2);border-radius:18px 18px 0 0;padding:16px 14px calc(16px + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
 #sheet h2{margin:0 0 10px;font-size:17px;display:flex;justify-content:space-between;align-items:center}
+.update-bar{position:fixed;left:0;right:0;bottom:calc(60px + env(safe-area-inset-bottom));z-index:40;display:none;align-items:center;justify-content:center;gap:8px;background:#2a2410;border-top:1px solid var(--gold);padding:6px 10px;font-size:12px;color:var(--gold)}
 #toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);background:rgba(30,38,52,.96);color:#fff;padding:9px 16px;border-radius:20px;font-size:13px;z-index:99;opacity:0;transition:opacity .2s;pointer-events:none;max-width:86%;text-align:center}
 #toast.show{opacity:1}
 .msg{margin:8px 0;display:flex}

@@ -35,4 +35,19 @@ const fb = C.selectStocks(sinaRows, 'momentum', 10, '2026-12-31');
 assert(fb.source === 'sina' && fb.list.length === 10 && !!fb.note, 'sina fallback momentum pool=' + fb.poolSize + ' note=' + (fb.note ? 'yes' : 'no'));
 const fb2 = C.selectStocks(sinaRows, 'value', 5, '2026-12-31');
 assert(fb2.source === 'sina' && fb2.list.length === 5 && fb2.note === '', 'sina fallback value has no note');
+// 8) 涨跌停/停牌过滤
+function mkBars(opens, closes) { return opens.map((o, i) => ({ d: 'D' + i, o: o, c: closes[i], h: Math.max(o, closes[i]), l: Math.min(o, closes[i]), v: 1000 })); }
+const lb = mkBars([10, 10, 11, 10.5, 10.5], [10, 10, 11, 10.5, 10.5]); // 第3天(D2)开盘 11 = 昨收10的+10%涨停
+const rbLimit = C.backtest(lb, [false, true, true, true, true], { capital: 100000 });
+assert(rbLimit.trades[0].d === 'D3', 'limit-up open blocks buy, buys next day: ' + rbLimit.trades[0].d + ' blocked=' + rbLimit.blockedDays);
+assert(rbLimit.blockedDays >= 1, 'blockedDays counted');
+const sb = mkBars([10, 10, 10, 10, 9, 9], [10, 10, 10, 10, 9, 9]); // 第5天开盘 9 = -10%跌停
+const rsLimit = C.backtest(sb, [true, true, true, true, false, false], { capital: 100000 });
+assert(rsLimit.trades.length === 2 && rsLimit.trades[1].d === 'D5', 'limit-down open blocks sell, sells next day: ' + rsLimit.trades[1].d);
+const susp = mkBars([10, 10, 0, 10, 10], [10, 10, 10, 10, 10]); susp[2].v = 0;
+const rsSusp = C.backtest(susp, [false, true, true, true, true], { capital: 100000 });
+assert(rsSusp.trades.length === 1 && rsSusp.trades[0].d === 'D3', 'suspended day skipped: bought ' + rsSusp.trades[0].d);
+// 9) 等权组合模式：两只不同涨幅，等权组合收益介于两者之间
+const peq = C.rotationBacktest([{ code: 'A', name: '涨', bars: mkBars(Array(120).fill(1).map((_, i) => 1 + i * 0.01), Array(120).fill(1).map((_, i) => 1 + i * 0.01)) }, { code: 'B', name: '平', bars: mkBars(Array(120).fill(1), Array(120).fill(1)) }], { equal: true, rebal: 20, lookback: 1, ma: 0 });
+assert(peq.metrics && peq.metrics.totalReturn > 0.2 && peq.metrics.totalReturn < 1.2, 'equal-weight portfolio return ' + peq.metrics.totalReturn.toFixed(3));
 console.log('DONE');

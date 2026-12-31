@@ -1,7 +1,9 @@
 package com.quant.app;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
@@ -15,8 +17,10 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -28,7 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 public class MainActivity extends Activity {
-    private static final String VERSION = "1.0.1";
+    private static final String VERSION = "1.1.0";
     private WebView web;
 
     @Override
@@ -114,6 +118,85 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void toast(String msg) {
             runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+        }
+
+        /** 用系统浏览器打开链接（版本更新下载 APK） */
+        @JavascriptInterface
+        public void openUrl(String url) {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (Exception ignore) { }
+        }
+
+        /** 流式 POST（SSE）：模型每吐一段文本就回调 window.__aiDelta(txt)，结束调 window.__aiDone()，出错调 window.__aiError(msg) */
+        @JavascriptInterface
+        public void httpPostStream(final String url, final String headersJson, final String body) {
+            new Thread(() -> {
+                HttpURLConnection c = null;
+                try {
+                    URL u = new URL(url);
+                    c = (HttpURLConnection) u.openConnection();
+                    c.setRequestMethod("POST");
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(180000);
+                    c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+                    c.setRequestProperty("Accept", "text/event-stream");
+                    if (headersJson != null && !headersJson.isEmpty()) {
+                        JSONObject h = new JSONObject(headersJson);
+                        Iterator<String> it = h.keys();
+                        while (it.hasNext()) { String k = it.next(); c.setRequestProperty(k, h.getString(k)); }
+                    }
+                    c.setDoOutput(true);
+                    c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    byte[] bs = body.getBytes("UTF-8");
+                    c.setFixedLengthStreamingMode(bs.length);
+                    OutputStream os = c.getOutputStream();
+                    os.write(bs); os.flush(); os.close();
+                    int code = c.getResponseCode();
+                    InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                    if (is == null) { callJs("__aiError", "HTTP " + code); return; }
+                    BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+                    String line;
+                    StringBuilder errBody = new StringBuilder();
+                    while ((line = br.readLine()) != null) {
+                        if (line.startsWith("data:")) {
+                            String data = line.substring(5).trim();
+                            if (data.equals("[DONE]")) break;
+                            try {
+                                JSONObject j = new JSONObject(data);
+                                JSONObject er = j.optJSONObject("error");
+                                if (er != null) { callJs("__aiError", er.optString("message", "模型返回错误")); return; }
+                                JSONArray ch = j.optJSONArray("choices");
+                                if (ch != null && ch.length() > 0) {
+                                    JSONObject d = ch.getJSONObject(0).optJSONObject("delta");
+                                    if (d != null && d.has("content") && !d.isNull("content")) callJs("__aiDelta", d.optString("content"));
+                                }
+                            } catch (Exception parse) { /* 非 JSON 行忽略 */ }
+                        } else if (code >= 400 && errBody.length() < 600) {
+                            errBody.append(line);
+                        }
+                    }
+                    br.close();
+                    if (code >= 400) {
+                        String eb = errBody.toString().replaceAll("\\s+", " ").trim();
+                        callJs("__aiError", "HTTP " + code + (eb.isEmpty() ? "" : " " + eb.substring(0, Math.min(200, eb.length()))));
+                    } else {
+                        callJs("__aiDone", "");
+                    }
+                } catch (Exception e) {
+                    String m = e.getMessage();
+                    callJs("__aiError", m == null ? e.getClass().getSimpleName() : m);
+                } finally {
+                    if (c != null) c.disconnect();
+                }
+            }).start();
+        }
+
+        private void callJs(String fn, String arg) {
+            final String js = "window." + fn + " && window." + fn + "(" + JSONObject.quote(arg == null ? "" : arg) + ")";
+            runOnUiThread(() -> web.evaluateJavascript(js, null));
         }
 
         @JavascriptInterface

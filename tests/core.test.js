@@ -50,4 +50,14 @@ assert(rsSusp.trades.length === 1 && rsSusp.trades[0].d === 'D3', 'suspended day
 // 9) 等权组合模式：两只不同涨幅，等权组合收益介于两者之间
 const peq = C.rotationBacktest([{ code: 'A', name: '涨', bars: mkBars(Array(120).fill(1).map((_, i) => 1 + i * 0.01), Array(120).fill(1).map((_, i) => 1 + i * 0.01)) }, { code: 'B', name: '平', bars: mkBars(Array(120).fill(1), Array(120).fill(1)) }], { equal: true, rebal: 20, lookback: 1, ma: 0 });
 assert(peq.metrics && peq.metrics.totalReturn > 0.2 && peq.metrics.totalReturn < 1.2, 'equal-weight portfolio return ' + peq.metrics.totalReturn.toFixed(3));
+// 10) MACD / KDJ
+const upCloses = Array.from({ length: 60 }, (_, i) => 10 + i * 0.2);
+const md = C.macd(upCloses);
+assert(md.dif[59] > 0 && md.dif[59] > md.dea[59] && md.hist[59] > 0, 'macd: rising series DIF>DEA>0, hist ' + md.hist[59].toFixed(3));
+assert(md.dea[0] != null && md.dif[0] === 0, 'macd: DIF/DEA defined from first bar (EMA seeds with first value)');
+const kd = C.kdj(bars);
+assert(kd.k[0] == null && kd.k[8] != null, 'kdj: first value at index 8');
+const lastK = kd.k[kd.k.length - 1], lastD = kd.d[kd.d.length - 1];
+assert(lastK >= 0 && lastK <= 100 && lastD >= 0 && lastD <= 100 && Math.abs(kd.j[kd.j.length - 1] - (3 * lastK - 2 * lastD)) < 1e-9, 'kdj: K/D in 0-100, J=3K-2D');
+assert(C.emaSeries([1, 2, 3, 4], 3).length === 4 && Math.abs(C.emaSeries([5, 5, 5], 3)[2] - 5) < 1e-9, 'ema: const series stays const');
 console.log('DONE');

@@ -28,6 +28,15 @@ const SHOTS = path.join(__dirname, 'shots');
 fs.mkdirSync(SHOTS, { recursive: true });
 const PORT = 8765;
 const SNAP = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'snapshot_synth.json'), 'utf8'));
+function klineFixture(url) {
+  const u = new URL(url); const klt = u.searchParams.get('klt') || '101'; const secid = (u.searchParams.get('secid') || '1.510300').split('.')[1];
+  let seed = 0; for (const ch of secid) seed = (seed * 31 + ch.charCodeAt(0)) % 100000;
+  let s = seed + 7; const rnd = () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; };
+  const n = klt === '101' ? 500 : (klt === '102' ? 220 : 72); const stepDays = klt === '101' ? 1 : (klt === '102' ? 7 : 30);
+  let p = 5 + (seed % 50); const out = []; const end = Date.UTC(2026, 11, 31);
+  for (let i = n - 1; i >= 0; i--) { const d = new Date(end - i * stepDays * 86400000).toISOString().slice(0, 10); const chg = (rnd() - 0.48) * 0.06; const o = p; const c = Math.max(0.5, p * (1 + chg)); const h = Math.max(o, c) * (1 + rnd() * 0.02); const l = Math.min(o, c) * (1 - rnd() * 0.02); const v = Math.round(10000 + rnd() * 500000); out.push(d + ',' + o.toFixed(2) + ',' + c.toFixed(2) + ',' + h.toFixed(2) + ',' + l.toFixed(2) + ',' + v + ',' + (v * c).toFixed(0)); p = c; }
+  return JSON.stringify({ rc: 0, data: { code: secid, klines: out } });
+}
 function clistPage(pn) { return JSON.stringify({ rc: 0, data: { total: SNAP.length, diff: SNAP.slice((pn - 1) * 100, pn * 100) } }); }
 function quoteOf(code) {
   const f = SNAP.find(r => r.f12 === code);
@@ -59,6 +68,7 @@ const server = http.createServer(async (req, res) => {
       const target = u.searchParams.get('u');
       if (target.includes('clist/get')) { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(clistPage(Number(new URL(target).searchParams.get('pn') || 1))); return; }
       if (target.includes('ulist.np/get')) { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(ulistPage(target)); return; }
+      if (target.includes('push2his.eastmoney.com') && target.includes('kline/get')) { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(klineFixture(target)); return; }
       if (target.startsWith('http://127.0.0.1:' + PORT + '/mockai')) {
         let body = ''; for await (const c of req) body += c;
         let asked = ''; try { const j = JSON.parse(body); asked = j.messages[j.messages.length - 1].content; } catch (e) {}
@@ -75,7 +85,7 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/batch' && req.method === 'POST') {
       let body = ''; for await (const c of req) body += c;
       const urls = JSON.parse(body);
-      const arr = urls.map((u) => clistPage(Number(new URL(u).searchParams.get('pn') || 1)));
+      const arr = urls.map((u) => u.includes('kline/get') ? klineFixture(u) : clistPage(Number(new URL(u).searchParams.get('pn') || 1)));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(arr));
       return;
@@ -134,6 +144,28 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   await page.click('button:has-text("开始选股")');
   await page.waitForFunction(() => document.body.innerText.includes('低估值蓝筹 · Top'), null, { timeout: 40000 });
   ok('选股-低估值策略可切换', true);
+
+  // 2.5) K线：日/周/月 + 均线 + 成交量 + MACD/KDJ
+  await page.click('#view .list .item >> nth=0');
+  await page.waitForSelector('#mask.open #stkChart', { timeout: 20000 });
+  await page.click('#mask.open button:has-text("K线·指标")');
+  await page.waitForSelector('#kline.open #kchart', { timeout: 20000 });
+  await page.waitForFunction(() => { const e = document.querySelector('#klegend'); return e && e.textContent.includes('MA5') && e.textContent.includes('DIF'); }, null, { timeout: 30000 });
+  ok('K线-日K：蜡烛+均线+MACD', true, (await page.locator('#klegend').innerText()).replace(/\n/g, ' ').slice(0, 70));
+  await shot('02b_kline_daily');
+  await page.click('#kline .chip:has-text("周K")');
+  await page.waitForFunction(() => { const s = document.querySelector('#kstats'), l = document.querySelector('#klegend'); return s && /根K线/.test(s.textContent) && l && l.textContent.includes('MA5'); }, null, { timeout: 30000 });
+  await sleep(300);
+  ok('K线-周K切换', (await page.locator('#kline').innerText()).includes('周K'));
+  await page.click('#kline .chip:has-text("KDJ")');
+  await page.waitForFunction(() => { const e = document.querySelector('#klegend'); return e && e.textContent.includes('J '); }, null, { timeout: 10000 });
+  ok('K线-KDJ副图', true, (await page.locator('#klegend').innerText()).split('\n').pop().slice(0, 50));
+  await shot('02c_kline_kdj');
+  await page.click('#kline .chip:has-text("月K")');
+  await page.waitForFunction(() => { const s = document.querySelector('#kstats'), l = document.querySelector('#klegend'); return s && /根K线/.test(s.textContent) && l && l.textContent.includes('J '); }, null, { timeout: 30000 });
+  ok('K线-月K切换', true, (await page.locator('#kstats').innerText()).slice(0, 40));
+  await page.click('#kline .kbar .icon-btn');
+  await page.click('#mask.open .icon-btn');
 
   // 3) 策略回测（单标的）
   await page.click('#tabbar button[data-tab="strat"]');

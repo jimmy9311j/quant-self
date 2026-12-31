@@ -30,6 +30,34 @@
     }
     return out;
   }
+  function emaSeries(arr, n) {
+    const out = new Array(arr.length).fill(null); const k = 2 / (n + 1); let prev = null;
+    for (let i = 0; i < arr.length; i++) { const v = arr[i]; if (v == null || !isFinite(v)) continue; prev = prev == null ? v : v * k + prev * (1 - k); out[i] = prev; }
+    return out;
+  }
+  function macd(closes, fast, slow, sig) {
+    fast = fast || 12; slow = slow || 26; sig = sig || 9;
+    const ef = emaSeries(closes, fast), es = emaSeries(closes, slow);
+    const dif = closes.map((_, i) => (ef[i] != null && es[i] != null) ? ef[i] - es[i] : null);
+    const dea = new Array(closes.length).fill(null); const k = 2 / (sig + 1); let prev = null;
+    for (let i = 0; i < closes.length; i++) { if (dif[i] == null) continue; prev = prev == null ? dif[i] : dif[i] * k + prev * (1 - k); dea[i] = prev; }
+    const hist = closes.map((_, i) => (dif[i] != null && dea[i] != null) ? (dif[i] - dea[i]) * 2 : null);
+    return { dif: dif, dea: dea, hist: hist };
+  }
+  function kdj(bars, n, m1, m2) {
+    n = n || 9; m1 = m1 || 3; m2 = m2 || 3;
+    const K = new Array(bars.length).fill(null), D = new Array(bars.length).fill(null), J = new Array(bars.length).fill(null);
+    let k = 50, d = 50;
+    for (let i = 0; i < bars.length; i++) {
+      if (i < n - 1) continue;
+      let hi = -Infinity, lo = Infinity;
+      for (let j = i - n + 1; j <= i; j++) { if (bars[j].h > hi) hi = bars[j].h; if (bars[j].l < lo) lo = bars[j].l; }
+      const rsv = hi === lo ? 50 : (bars[i].c - lo) / (hi - lo) * 100;
+      k = (m1 - 1) / m1 * k + rsv / m1; d = (m2 - 1) / m2 * d + k / m2;
+      K[i] = k; D[i] = d; J[i] = 3 * k - 2 * d;
+    }
+    return { k: K, d: D, j: J };
+  }
   function maxDrawdown(values) {
     let peak = -Infinity, mdd = 0;
     for (const v of values) { if (v > peak) peak = v; const dd = v / peak - 1; if (dd < mdd) mdd = dd; }
@@ -346,7 +374,7 @@
   function sellFee(amt) { return Math.max(5, amt * 0.00025) + amt * 0.0005; }
 
   return {
-    smaSeries: smaSeries, rsiSeries: rsiSeries, maxDrawdown: maxDrawdown, backtest: backtest, computeMetrics: computeMetrics,
+    smaSeries: smaSeries, rsiSeries: rsiSeries, emaSeries: emaSeries, macd: macd, kdj: kdj, maxDrawdown: maxDrawdown, backtest: backtest, computeMetrics: computeMetrics,
     STRATS: STRATS, runSingleBacktest: runSingleBacktest, rotationBacktest: rotationBacktest,
     PRESETS: PRESETS, selectStocks: selectStocks, buyFee: buyFee, sellFee: sellFee, zmap: zmap, zlog: zlog
   };

@@ -149,10 +149,10 @@
         return ['000001', '399001', '399006', '000300', '399005', '000688'].map(function (c) { return m[c]; }).filter(Boolean);
       });
     },
-    kline: function (code, years) {
-      var y = new Date(); y.setFullYear(y.getFullYear() - (years || 3));
-      var beg = y.getFullYear() + pad(y.getMonth() + 1) + pad(y.getDate());
-      var url = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + secid(code) + '&klt=101&fqt=1&beg=' + beg + '&end=20500101&lmt=100000&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56,f57';
+    kline: function (code, years, klt) {
+      var beg = '0';
+      if (years > 0) { var y = new Date(); y.setFullYear(y.getFullYear() - years); beg = y.getFullYear() + pad(y.getMonth() + 1) + pad(y.getDate()); }
+      var url = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + secid(code) + '&klt=' + (klt || 101) + '&fqt=1&beg=' + beg + '&end=20500101&lmt=100000&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56,f57';
       return emJson(url).then(function (j) {
         var ks = (j.data && j.data.klines) || [];
         return ks.map(function (s) { var a = s.split(','); return { d: a[0], o: num(a[1]), c: num(a[2]), h: num(a[3]), l: num(a[4]), v: num(a[5]), amt: num(a[6]) }; }).filter(function (b) { return b.o > 0 && b.c > 0; });
@@ -323,12 +323,12 @@
       if (mom60 == null && closes.length > 61) mom60 = closes[last] / closes[last - 60] - 1;
       var html = '<h2><span>' + esc(q.name) + ' <span class="muted small">' + code + '</span></span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
       html += '<div class="row between"><div><div style="font-size:26px;font-weight:800" class="' + cls(q.pct) + '">' + fmt.num(q.price) + '</div><div class="' + cls(q.pct) + '" style="font-weight:600">' + fmt.pctRaw(q.pct) + (q.chg != null ? '　' + (q.chg > 0 ? '+' : '') + fmt.num(q.chg) : '') + '</div></div><div class="small muted" style="text-align:right">今开 ' + fmt.num(q.open) + '<br>最高 ' + fmt.num(q.high) + '　最低 ' + fmt.num(q.low) + '</div></div>';
-      html += '<canvas id="stkChart" class="chart mini" style="margin-top:8px"></canvas>';
+      html += '<canvas id="stkChart" class="chart mini" style="margin-top:8px" onclick="App.openKline(\'' + code + '\')"></canvas>';
       if (bars.length) {
         html += '<div class="grid4" style="margin-top:8px"><div class="stat"><div class="k">MA5</div><div class="v sm">' + fmt.num(ma5[last]) + '</div></div><div class="stat"><div class="k">MA20</div><div class="v sm">' + fmt.num(ma20[last]) + '</div></div><div class="stat"><div class="k">MA60</div><div class="v sm">' + fmt.num(ma60[last]) + '</div></div><div class="stat"><div class="k">60日涨幅</div><div class="v sm ' + cls(mom60) + '">' + fmt.pctRaw(mom60) + '</div></div></div>';
       }
       html += '<div class="grid3" style="margin-top:8px"><div class="stat"><div class="k">换手率</div><div class="v sm">' + (q.turnover != null ? fmt.num(q.turnover) + '%' : '--') + '</div></div><div class="stat"><div class="k">量比</div><div class="v sm">' + fmt.num(q.volRatio) + '</div></div><div class="stat"><div class="k">市盈率(动)</div><div class="v sm">' + fmt.num(pe) + '</div></div></div>';
-      html += '<div class="row" style="margin-top:12px;flex-wrap:wrap"><button class="btn sm" onclick="App.toggleWatch(\'' + code + '\');App.openStock(\'' + code + '\')">' + (inWatch ? '移出自选' : '加自选') + '</button><button class="btn sm red" onclick="App.openTrade(\'' + code + '\',\'buy\')">模拟买入</button><button class="btn sm green" onclick="App.openTrade(\'' + code + '\',\'sell\')">模拟卖出</button><button class="btn sm blue" onclick="App.aiAsk(\'请结合技术面和基本面，分析 ' + code + ' ' + esc(q.name) + ' 当前处于什么状态，风险和关注点是什么？\')">AI 诊断</button></div>';
+      html += '<div class="row" style="margin-top:12px;flex-wrap:wrap"><button class="btn sm" onclick="App.toggleWatch(\'' + code + '\');App.openStock(\'' + code + '\')">' + (inWatch ? '移出自选' : '加自选') + '</button><button class="btn sm blue" onclick="App.openKline(\'' + code + '\')">K线·指标</button><button class="btn sm red" onclick="App.openTrade(\'' + code + '\',\'buy\')">模拟买入</button><button class="btn sm green" onclick="App.openTrade(\'' + code + '\',\'sell\')">模拟卖出</button><button class="btn sm blue" onclick="App.aiAsk(\'请结合技术面和基本面，分析 ' + code + ' ' + esc(q.name) + ' 当前处于什么状态，风险和关注点是什么？\')">AI 诊断</button></div>';
       html += '<div class="note" style="margin-top:8px">K线为前复权日线（近 ' + bars.length + ' 个交易日），黄线收盘价，灰线 MA20。</div>';
       openSheet(html);
       var cv = $('#stkChart');
@@ -336,6 +336,143 @@
       // 缓存给 AI 用
       State.lastStock = { code: code, name: q.name, price: q.price, pct: q.pct, mom60: mom60, pe: pe, pb: row.pb, ma5: ma5[last], ma20: ma20[last], ma60: ma60[last], bars: bars.length, recent: bars.slice(-20).map(function (b) { return b.c; }), recentFrom: bars.length ? bars[Math.max(0, bars.length - 20)].d : '' };
     }).catch(function (e) { openSheet('<h2>加载失败</h2><div class="muted">' + esc(e.message) + '</div><div class="row" style="margin-top:10px"><button class="btn" onclick="App.closeSheet()">关闭</button></div>'); });
+  }
+
+  /* ---------------- K线（日/周/月 + 成交量 + 均线 + MACD/KDJ） ---------------- */
+  function klineYears(klt) { return klt === '101' ? 2 : (klt === '102' ? 5 : 0); }
+  function openKline(code, name) {
+    State.kline = { code: code, name: name || code, klt: '101', ind: 'macd', bars: [], quote: (State.quotes || {})[code] || null, loading: true, err: '' };
+    var el = $('#kline'); el.classList.add('open');
+    document.body.style.overflow = 'hidden';
+    renderKline(); loadKlineData();
+  }
+  function closeKline() { var el = $('#kline'); if (el) el.classList.remove('open'); document.body.style.overflow = ''; }
+  function setKlt(k) { if (State.kline.klt === k) return; State.kline.klt = k; State.kline.loading = true; State.kline.bars = []; State.kline.err = ''; renderKline(); loadKlineData(); }
+  function setInd(i) { State.kline.ind = i; renderKline(); }
+  function loadKlineData() {
+    var k = State.kline; if (!k || !k.code) return;
+    var reqCode = k.code, reqKlt = k.klt;
+    Promise.all([API.kline(k.code, klineYears(k.klt), k.klt), API.quotes([k.code]).catch(function () { return {}; })]).then(function (res) {
+      if (State.kline !== k || k.code !== reqCode || k.klt !== reqKlt) return;
+      k.bars = res[0]; if (res[1][reqCode]) { k.quote = res[1][reqCode]; if (k.quote.name) k.name = k.quote.name; }
+      k.loading = false; renderKline();
+    }).catch(function (e) { if (State.kline !== k) return; k.loading = false; k.err = e.message; renderKline(); });
+  }
+  function klineLegend(bars, ind) {
+    var n = bars.length, c = bars.map(function (b) { return b.c; }); if (n < 2) return '';
+    var i = n - 1, s = '';
+    var ma5 = C.smaSeries(c, 5), ma10 = C.smaSeries(c, 10), ma20 = C.smaSeries(c, 20), ma60 = C.smaSeries(c, 60);
+    s += '<span style="color:#f7d154">MA5 ' + fmt.num(ma5[i]) + '</span> <span style="color:#4c8dff">MA10 ' + fmt.num(ma10[i]) + '</span> <span style="color:#ff8a3d">MA20 ' + fmt.num(ma20[i]) + '</span> <span style="color:#b07cff">MA60 ' + fmt.num(ma60[i]) + '</span>';
+    if (ind === 'macd') { var m = C.macd(c); s += '<br><span style="color:#f7d154">DIF ' + fmt.num(m.dif[i], 3) + '</span> <span style="color:#4c8dff">DEA ' + fmt.num(m.dea[i], 3) + '</span> <span style="color:' + (m.hist[i] >= 0 ? '#f04a4a' : '#1fb86a') + '">MACD ' + fmt.num(m.hist[i], 3) + '</span>'; }
+    else { var k2 = C.kdj(bars); s += '<br><span style="color:#f7d154">K ' + fmt.num(k2.k[i], 1) + '</span> <span style="color:#4c8dff">D ' + fmt.num(k2.d[i], 1) + '</span> <span style="color:#ff6ac1">J ' + fmt.num(k2.j[i], 1) + '</span>'; }
+    return s;
+  }
+  function drawKlineChart(canvas, bars, indKey) {
+    if (!canvas) return;
+    var dpr = window.devicePixelRatio || 1;
+    var w = canvas.clientWidth || 360, h = canvas.clientHeight || 430;
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    var ctx = canvas.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+    var n = bars.length; if (n < 2) { ctx.fillStyle = '#7c8798'; ctx.font = '13px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('K线数据不足', w / 2, h / 2); return; }
+    var c = bars.map(function (b) { return b.c; });
+    var ma5 = C.smaSeries(c, 5), ma10 = C.smaSeries(c, 10), ma20 = C.smaSeries(c, 20), ma60 = C.smaSeries(c, 60);
+    var padR = 42, padL = 2, top = 6, gap = 12, bottomPad = 14;
+    var usableH = h - top - bottomPad;
+    var indH = usableH * 0.22, volH = usableH * 0.15;
+    var priceH = usableH - volH - indH - gap * 2;
+    var priceTop = top, priceBot = priceTop + priceH;
+    var volTop = priceBot + gap, volBot = volTop + volH;
+    var indTop = volBot + gap, indBot = indTop + indH;
+    var mx = -Infinity, mn = Infinity;
+    bars.forEach(function (b) { if (b.h > mx) mx = b.h; if (b.l < mn) mn = b.l; });
+    [ma5, ma10, ma20, ma60].forEach(function (m) { m.forEach(function (v) { if (v != null) { if (v > mx) mx = v; if (v < mn) mn = v; } }); });
+    var pd = (mx - mn) * 0.04 || 1; mn -= pd; mx += pd;
+    var step = (w - padL - padR) / n;
+    var bw = Math.max(1, Math.min(10, step * 0.68));
+    var X = function (i) { return padL + step * (i + 0.5); };
+    var Y = function (v) { return priceTop + priceH * (1 - (v - mn) / (mx - mn)); };
+    ctx.font = '10px sans-serif'; ctx.textBaseline = 'middle';
+    for (var g = 0; g <= 4; g++) {
+      var gy = priceTop + priceH * g / 4;
+      ctx.strokeStyle = 'rgba(255,255,255,.06)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
+      ctx.fillStyle = '#7c8798'; ctx.textAlign = 'left'; ctx.fillText((mx - (mx - mn) * g / 4).toFixed(2), w - padR + 3, gy);
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,.06)'; ctx.beginPath(); ctx.moveTo(padL, volBot); ctx.lineTo(w - padR, volBot); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(padL, indBot); ctx.lineTo(w - padR, indBot); ctx.stroke();
+    var UP = '#f04a4a', DN = '#1fb86a';
+    var vmx = 0; bars.forEach(function (b) { if (b.v > vmx) vmx = b.v; });
+    for (var i = 0; i < n; i++) {
+      var b = bars[i], x = X(i), up = b.c >= b.o, col = up ? UP : DN;
+      ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x, Y(b.h)); ctx.lineTo(x, Y(b.l)); ctx.stroke();
+      var y1 = Y(Math.max(b.o, b.c)), y2 = Y(Math.min(b.o, b.c));
+      ctx.fillRect(x - bw / 2, y1, bw, Math.max(1, y2 - y1));
+      if (vmx > 0) { var vh = (b.v || 0) / vmx * (volH - 2); ctx.globalAlpha = 0.78; ctx.fillRect(x - bw / 2, volBot - vh, bw, Math.max(1, vh)); ctx.globalAlpha = 1; }
+    }
+    [[ma5, '#f7d154'], [ma10, '#4c8dff'], [ma20, '#ff8a3d'], [ma60, '#b07cff']].forEach(function (m) {
+      ctx.strokeStyle = m[1]; ctx.lineWidth = 1.1; ctx.beginPath(); var st = false;
+      for (var i2 = 0; i2 < n; i2++) { var v = m[0][i2]; if (v == null) { st = false; continue; } var px = X(i2), py = Y(v); if (!st) { ctx.moveTo(px, py); st = true; } else ctx.lineTo(px, py); }
+      ctx.stroke();
+    });
+    if (indKey === 'macd') {
+      var md = C.macd(c), mxv = 0;
+      md.dif.concat(md.dea, md.hist).forEach(function (v) { if (v != null && Math.abs(v) > mxv) mxv = Math.abs(v); }); if (!mxv) mxv = 0.01;
+      var mid = indTop + indH / 2;
+      var IY = function (v) { return mid - v / mxv * (indH / 2 - 2); };
+      ctx.strokeStyle = 'rgba(255,255,255,.08)'; ctx.beginPath(); ctx.moveTo(padL, mid); ctx.lineTo(w - padR, mid); ctx.stroke();
+      for (var j = 0; j < n; j++) {
+        if (md.hist[j] == null) continue;
+        ctx.fillStyle = md.hist[j] >= 0 ? UP : DN; var hy = IY(md.hist[j]);
+        ctx.fillRect(X(j) - Math.max(1, bw * 0.35), Math.min(mid, hy), Math.max(1, bw * 0.7), Math.max(1, Math.abs(hy - mid)));
+      }
+      [[md.dif, '#f7d154'], [md.dea, '#4c8dff']].forEach(function (s) {
+        ctx.strokeStyle = s[1]; ctx.lineWidth = 1.1; ctx.beginPath(); var st2 = false;
+        for (var kk = 0; kk < n; kk++) { if (s[0][kk] == null) { st2 = false; continue; } var px2 = X(kk), py2 = IY(s[0][kk]); if (!st2) { ctx.moveTo(px2, py2); st2 = true; } else ctx.lineTo(px2, py2); }
+        ctx.stroke();
+      });
+      ctx.fillStyle = '#7c8798'; ctx.textAlign = 'left'; ctx.fillText('MACD(12,26,9)', padL + 2, indTop + 8);
+    } else {
+      var kj = C.kdj(bars), lo = Infinity, hi = -Infinity;
+      [kj.k, kj.d, kj.j].forEach(function (a) { a.forEach(function (v) { if (v != null) { if (v < lo) lo = v; if (v > hi) hi = v; } }); });
+      if (!isFinite(lo)) { lo = 0; hi = 100; }
+      var pd2 = (hi - lo) * 0.05 || 1; lo -= pd2; hi += pd2;
+      var JY = function (v) { return indTop + indH * (1 - (v - lo) / (hi - lo)); };
+      [20, 50, 80].forEach(function (lv) { if (lv > lo && lv < hi) { ctx.strokeStyle = 'rgba(255,255,255,.07)'; ctx.beginPath(); ctx.moveTo(padL, JY(lv)); ctx.lineTo(w - padR, JY(lv)); ctx.stroke(); } });
+      [[kj.k, '#f7d154'], [kj.d, '#4c8dff'], [kj.j, '#ff6ac1']].forEach(function (s) {
+        ctx.strokeStyle = s[1]; ctx.lineWidth = 1.1; ctx.beginPath(); var st3 = false;
+        for (var kk2 = 0; kk2 < n; kk2++) { if (s[0][kk2] == null) { st3 = false; continue; } var px3 = X(kk2), py3 = JY(s[0][kk2]); if (!st3) { ctx.moveTo(px3, py3); st3 = true; } else ctx.lineTo(px3, py3); }
+        ctx.stroke();
+      });
+      ctx.fillStyle = '#7c8798'; ctx.textAlign = 'left'; ctx.fillText('KDJ(9,3,3)', padL + 2, indTop + 8);
+    }
+    // 日期刻度
+    ctx.fillStyle = '#7c8798'; ctx.textBaseline = 'bottom';
+    var li = [0, Math.floor((n - 1) / 2), n - 1];
+    li.forEach(function (ix, t) { ctx.textAlign = t === 0 ? 'left' : (t === 1 ? 'center' : 'right'); ctx.fillText(String(bars[ix].d), t === 0 ? padL : (t === 1 ? w / 2 : w - padR), h - 1); });
+  }
+  function renderKline() {
+    var k = State.kline, el = $('#kline'); if (!el || !k) return;
+    var q = k.quote || {};
+    var h = '<div class="kbar"><button class="icon-btn" onclick="App.closeKline()">✕</button><div class="ktitle"><b>' + esc(k.name) + '</b> <span class="muted small">' + esc(k.code) + '</span></div><div class="kprice ' + cls(q.pct) + '">' + fmt.num(q.price) + ' <span class="small">' + fmt.pctRaw(q.pct) + '</span></div></div>';
+    h += '<div class="kchips">';
+    [['101', '日K'], ['102', '周K'], ['103', '月K']].forEach(function (x) { h += '<button class="chip ' + (k.klt === x[0] ? 'on' : '') + '" onclick="App.setKlt(\'' + x[0] + '\')">' + x[1] + '</button>'; });
+    h += '<span class="small muted" style="margin-left:auto">前复权 · 蜡烛=涨红跌绿</span></div>';
+    if (k.loading) h += '<div class="empty" style="padding:120px 0"><span class="spinner"></span> 加载 K 线…</div>';
+    else if (k.err) h += '<div class="empty">K线加载失败：' + esc(k.err) + '</div>';
+    else if (!k.bars.length) h += '<div class="empty">没有K线数据</div>';
+    else {
+      h += '<canvas id="kchart" class="kcanvas"></canvas>';
+      h += '<div class="klegend" id="klegend"></div>';
+      var bars = k.bars, last = bars[bars.length - 1];
+      h += '<div class="kchips" style="margin-top:8px"><span class="small muted">副图</span><button class="chip ' + (k.ind === 'macd' ? 'on' : '') + '" onclick="App.setInd(\'macd\')">MACD</button><button class="chip ' + (k.ind === 'kdj' ? 'on' : '') + '" onclick="App.setInd(\'kdj\')">KDJ</button></div>';
+      h += '<div class="kstats small muted" id="kstats">' + bars.length + ' 根K线 · ' + esc(bars[0].d) + ' ~ ' + esc(last.d) + '　最新 开' + fmt.num(last.o) + ' 高' + fmt.num(last.h) + ' 低' + fmt.num(last.l) + ' 收' + fmt.num(last.c) + '</div>';
+    }
+    h += '<div class="row" style="margin-top:12px;gap:8px"><button class="btn sm red" style="flex:1" onclick="App.openTrade(\'' + k.code + '\',\'buy\')">模拟买入</button><button class="btn sm green" style="flex:1" onclick="App.openTrade(\'' + k.code + '\',\'sell\')">模拟卖出</button><button class="btn sm blue" style="flex:1" onclick="App.aiAsk(\'请结合' + (k.klt === '101' ? '日K' : (k.klt === '102' ? '周K' : '月K')) + '、均线、MACD/KDJ 和量能，分析 ' + k.code + ' ' + esc(k.name) + ' 当前的位置、趋势与风险。\')">AI 诊断</button></div>';
+    el.innerHTML = h;
+    if (!k.loading && !k.err && k.bars.length) {
+      drawKlineChart($('#kchart'), k.bars, k.ind);
+      var lg = $('#klegend'); if (lg) lg.innerHTML = klineLegend(k.bars, k.ind);
+    }
   }
 
   /* ---------------- 页面：选股 ---------------- */
@@ -999,6 +1136,7 @@
     setTimeout(checkUpdate, 1500);
   }
   window.onAndroidBack = function () {
+    var kv = $('#kline'); if (kv && kv.classList.contains('open')) { closeKline(); return true; }
     if ($('#mask').classList.contains('open')) { closeSheet(); return true; }
     if (State.tab !== 'home') { State.tab = 'home'; renderTab(); return true; }
     return false;
@@ -1008,6 +1146,7 @@
     openStock: openStock, toggleWatch: toggleWatch, addWatch: addWatchCode, searchStock: searchStock, searchAgain: searchAgain, removeWatch: removeWatch,
     setPreset: function (k) { State.sel.preset = k; renderPick(); }, setTopN: function (n) { State.sel.topN = n; renderPick(); }, runPick: runPick, aiPick: aiPick,
     openPickHist: openPickHist, delPickHist: delPickHist, runPortfolio: runPortfolio, openUrl: openUrl,
+    openKline: openKline, closeKline: closeKline, setKlt: setKlt, setInd: setInd,
     stratMode: function (m) { State.strat.mode = m; renderStrat(); }, syncStratCode: syncStratCode, stratChanged: stratChanged, runSingle: runSingle, runRot: runRot, aiStrat: aiStrat, aiRot: aiRot,
     paperInit: paperInit, paperConfirmReset: paperConfirmReset, paperReset: paperReset, refreshPaper: refreshPaper, openTrade: openTrade, lookupTrade: lookupTrade, relookupTrade: relookupTrade, tradeQtyInput: tradeQtyInput, tradeQuick: tradeQuick, confirmTrade: confirmTrade,
     saveAI: saveAI, testAI: testAI, clearChat: clearChat, aiSend: function () { var el = $('#aiInput'); var v = el ? el.value : ''; if (el) el.value = ''; sendAI(v); }, aiAsk: aiAsk,

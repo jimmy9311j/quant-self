@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b0e13">
+<title>量化自用</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <span id="pageTitle">行情</span><span id="dataStamp" class="stamp"></span>
+    <span class="grow"></span>
+    <button id="btnRefresh" class="icon-btn" title="刷新">⟳</button>
+    <button id="btnSettings" class="icon-btn" title="设置">⚙</button>
+  </header>
+  <main id="view"></main>
+  <nav id="tabbar">
+    <button data-tab="home" class="on" onclick="App.tab('home')"><i>📈</i><span>行情</span></button>
+    <button data-tab="pick" onclick="App.tab('pick')"><i>🎯</i><span>选股</span></button>
+    <button data-tab="strat" onclick="App.tab('strat')"><i>🧪</i><span>策略</span></button>
+    <button data-tab="paper" onclick="App.tab('paper')"><i>💰</i><span>模拟盘</span></button>
+    <button data-tab="ai" onclick="App.tab('ai')"><i>🤖</i><span>AI</span></button>
+  </nav>
+</div>
+<div id="mask" onclick="App.closeSheet()"><div id="sheet" onclick="event.stopPropagation()"></div></div>
+<div id="toast"></div>
+<script src="core.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

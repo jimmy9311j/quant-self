@@ -29,4 +29,10 @@ assert(val.list.length===5 && val.list[0].score>=val.list[4].score,'value works'
 assert(Math.abs(C.maxDrawdown([100,120,90,110])-(-0.25))<1e-9,'maxdd -25%');
 const etf = C.runSingleBacktest(mk(0.002),'trendMA',{n:60},{fund:true});
 assert(etf.metrics.trades===0,'uptrend buy-and-hold: no sell');
+// 7) 新浪备用快照（无 mom60/主力/量比）时的回退选股
+const sinaRows = rows.map(r => Object.assign({}, r, { mom60: null, ytd: null, volRatio: null, mainIn: null }));
+const fb = C.selectStocks(sinaRows, 'momentum', 10, '2026-12-31');
+assert(fb.source === 'sina' && fb.list.length === 10 && !!fb.note, 'sina fallback momentum pool=' + fb.poolSize + ' note=' + (fb.note ? 'yes' : 'no'));
+const fb2 = C.selectStocks(sinaRows, 'value', 5, '2026-12-31');
+assert(fb2.source === 'sina' && fb2.list.length === 5 && fb2.note === '', 'sina fallback value has no note');
 console.log('DONE');

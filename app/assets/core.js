@@ -267,7 +267,7 @@
     }
   };
 
-  function turnoverFilter(rows, preset, todayStr) {
+  function turnoverFilter(rows, preset, todayStr, allowNoMom) {
     const P = PRESETS[preset];
     const today = todayStr ? new Date(todayStr) : new Date();
     return rows.filter(function (r) {
@@ -282,7 +282,7 @@
           if ((today - d) / 86400000 < 120) return false;
         }
       }
-      if (preset === 'momentum') return r.mom60 != null && r.price >= 2;
+      if (preset === 'momentum') return (allowNoMom || r.mom60 != null) && r.price >= 2;
       if (preset === 'value') return r.pe > 0 && r.pe < 40 && r.pb > 0 && r.pb < 6 && r.mktCap >= 8e9 && r.amount >= 5000e4;
       if (preset === 'balanced') return r.pe > 0 && r.pe < 60 && r.pb > 0 && r.pb < 10 && r.amount >= 8000e4;
       return true;
@@ -291,22 +291,31 @@
 
   function selectStocks(rows, preset, topN, todayStr) {
     const P = PRESETS[preset] || PRESETS.momentum;
-    const pool = turnoverFilter(rows, preset, todayStr);
+    // 东财快照才有 mom60/ytd/volRatio/mainIn；回退到新浪快照时这些字段为 null，需要换权重
+    let momCnt = 0; for (const r of rows) { if (r && r.mom60 != null) momCnt++; }
+    const hasMom = rows.length > 0 && momCnt / rows.length >= 0.5;
+    const pool = turnoverFilter(rows, preset, todayStr, !hasMom);
     const feats = {
       mom60: pool.map(r => r.mom60), ytd: pool.map(r => r.ytd), pe: pool.map(r => r.pe), pb: pool.map(r => r.pb),
-      volRatio: pool.map(r => r.volRatio), logCap: pool.map(r => r.mktCap), mainRatio: pool.map(r => (r.amount > 0 && r.mainIn != null) ? r.mainIn / r.amount * 100 : null)
+      volRatio: pool.map(r => r.volRatio), logCap: pool.map(r => r.mktCap), mainRatio: pool.map(r => (r.amount > 0 && r.mainIn != null) ? r.mainIn / r.amount * 100 : null),
+      pct: pool.map(r => r.pct), turnover: pool.map(r => r.turnover), logAmt: pool.map(r => r.amount)
     };
-    const zs = {}; for (const k in feats) zs[k] = (k === 'logCap' ? zlog : zmap)(feats[k]);
+    const zs = {}; for (const k in feats) zs[k] = (k === 'logCap' || k === 'logAmt') ? zlog(feats[k]) : zmap(feats[k]);
+    let weights = P.weights, note = '';
+    if (!hasMom && preset !== 'value') {
+      weights = preset === 'momentum' ? { pct: 0.45, turnover: 0.25, logAmt: 0.30 } : { pct: 0.30, turnover: 0.20, logAmt: 0.20, pe: -0.15, pb: -0.15 };
+      note = '东财全市场快照被限流，已自动改用新浪快照：没有 60 日涨幅、量比与主力净流入，动量类因子改用 今日涨幅 + 换手率 + 成交额 近似，只能粗筛。';
+    }
     const out = pool.map(function (r, i) {
       let s = 0; const parts = [];
-      for (const k in P.weights) {
-        const w = P.weights[k]; const z = zs[k][i]; s += w * z;
+      for (const k in weights) {
+        const w = weights[k]; const z = zs[k][i]; s += w * z;
         parts.push({ k: k, z: z, w: w });
       }
       return Object.assign({}, r, { score: s, parts: parts, mainRatio: (r.amount > 0 && r.mainIn != null) ? r.mainIn / r.amount * 100 : null });
     });
     out.sort((a, b) => b.score - a.score);
-    return { preset: preset, presetName: P.name, poolSize: pool.length, list: out.slice(0, topN || 30) };
+    return { preset: preset, presetName: P.name + (hasMom ? '' : (preset === 'value' ? '' : '（备用源·近似）')), poolSize: pool.length, list: out.slice(0, topN || 30), source: hasMom ? 'eastmoney' : 'sina', note: note };
   }
 
   /* ============ 模拟盘费用 ============ */

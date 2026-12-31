@@ -63,7 +63,42 @@
   function secid(code) { return (/^(6|5|9)/.test(code) ? '1.' : '0.') + code; }
 
   var API = {
+    // 全市场快照：首选东财 clist（字段全）；东财被限流/断连时自动回退新浪 Market_Center（无60日涨幅/主力等字段）
     snapshot: function (onProgress) {
+      return API._emSnapshot(onProgress).then(function (rows) { API._snapSource = 'eastmoney'; return rows; }).catch(function (err) {
+        if (onProgress) onProgress(1, 1);
+        return API.sinaSnapshot(onProgress).then(function (rows) {
+          if (!rows || rows.length < 500) throw new Error((err && err.message ? err.message + '；' : '') + '新浪备用源也没有取到数据');
+          API._snapSource = 'sina'; return rows;
+        });
+      });
+    },
+    sinaSnapshot: function (onProgress) {
+      var base = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?num=100&sort=symbol&asc=1&node=hs_a&page=';
+      function norm(r) {
+        var mkt = num(r.mktcap), nmc = num(r.nmc);
+        return { code: r.code, name: r.name, price: num(r.trade), pct: num(r.changepercent), amount: num(r.amount), turnover: num(r.turnoverratio), pe: num(r.per), pb: num(r.pb), volRatio: null, mom60: null, ytd: null, mainIn: null, floatCap: nmc != null ? nmc * 1e4 : null, mktCap: mkt != null ? mkt * 1e4 : null, listDate: null, industry: '' };
+      }
+      function page(pn) { return httpGet(base + pn).then(function (t) { var a = JSON.parse(t); return Array.isArray(a) ? a.map(norm) : []; }); }
+      return httpGet('https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeStockCount?node=hs_a').then(function (t) {
+        var total = parseInt(String(t).replace(/[^0-9]/g, ''), 10) || 5600, pages = Math.ceil(total / 100), all = [];
+        if (window.Q && window.Q.httpGetBatch) {
+          var urls = []; for (var p = 1; p <= pages; p++) urls.push(base + p);
+          if (onProgress) onProgress(1, pages);
+          var arr = [];
+          try { arr = JSON.parse(Q.httpGetBatch(JSON.stringify(urls))) || []; } catch (e) { arr = []; }
+          var failed = [];
+          arr.forEach(function (t2, i) { if (t2 == null) { failed.push(i + 1); return; } try { var j = JSON.parse(t2); if (Array.isArray(j)) all = all.concat(j.map(norm)); else failed.push(i + 1); } catch (e) { failed.push(i + 1); } });
+          if (onProgress) onProgress(pages, pages);
+          var rp = Promise.resolve(); failed.slice(0, 10).forEach(function (pn) { rp = rp.then(function () { return page(pn).then(function (rows) { all = all.concat(rows); }).catch(function () {}); }); });
+          return rp.then(function () { return all; });
+        }
+        var chain = Promise.resolve();
+        for (var p2 = 1; p2 <= pages; p2++) { (function (pn) { chain = chain.then(function () { if (onProgress) onProgress(pn, pages); return page(pn).then(function (rows) { all = all.concat(rows); }).catch(function () {}); }); })(p2); }
+        return chain.then(function () { return all; });
+      });
+    },
+    _emSnapshot: function (onProgress) {
       // 接口单页最多返回 100 条，需要按 total 翻页拉全市场（约 56 页）
       var base = 'https://push2.eastmoney.com/api/qt/clist/get?pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f3&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23&fields=f2,f3,f6,f8,f9,f10,f12,f14,f20,f21,f23,f24,f25,f26,f62,f100';
       function norm(d) { return { code: d.f12, name: d.f14, price: num(d.f2), pct: num(d.f3), amount: num(d.f6), turnover: num(d.f8), pe: num(d.f9), pb: num(d.f23), volRatio: num(d.f10), mom60: num(d.f24), ytd: num(d.f25), mainIn: num(d.f62), floatCap: num(d.f21), mktCap: num(d.f20), listDate: num(d.f26), industry: d.f100 || '' }; }
@@ -280,9 +315,9 @@
     if (s.result) {
       var r = s.result;
       h += '<div class="card"><h3>' + r.presetName + ' · Top ' + r.list.length + ' <small>候选池 ' + r.poolSize + ' 只</small></h3>';
-      h += '<div class="note" style="margin-bottom:6px">评分 = 各因子横截面 z 分数 × 权重，仅供研究排序，不代表未来收益。</div><div class="list">';
+      h += '<div class="note" style="margin-bottom:6px">评分 = 各因子横截面 z 分数 × 权重，仅供研究排序，不代表未来收益。数据源：' + (r.source === 'sina' ? '新浪（东财限流备用）' : '东方财富') + '</div>' + (r.note ? '<div class="disclaimer">' + esc(r.note) + '</div>' : '') + '<div class="list">';
       r.list.forEach(function (x, i) {
-        h += '<div class="item" onclick="App.openStock(\'' + x.code + '\')"><div class="rank ' + (i < 3 ? 'top' : '') + '">' + (i + 1) + '</div><div class="mid"><div class="nm">' + esc(x.name) + '<span class="tag">' + esc(x.industry || '--') + '</span><span class="tag gold">评分 ' + x.score.toFixed(2) + '</span></div><div class="cd">60日 ' + fmt.pctRaw(x.mom60, 1) + ' · 主力净占比 ' + (x.mainRatio != null ? fmt.pctRaw(x.mainRatio, 1) : '--') + ' · 量比 ' + fmt.num(x.volRatio, 1) + ' · PE ' + fmt.num(x.pe, 1) + '</div></div><div class="rt"><div class="px">' + fmt.num(x.price) + '</div><div class="pc ' + cls(x.pct) + '">' + fmt.pctRaw(x.pct) + '</div></div></div>';
+        h += '<div class="item" onclick="App.openStock(\'' + x.code + '\')"><div class="rank ' + (i < 3 ? 'top' : '') + '">' + (i + 1) + '</div><div class="mid"><div class="nm">' + esc(x.name) + '<span class="tag">' + esc(x.industry || '--') + '</span><span class="tag gold">评分 ' + x.score.toFixed(2) + '</span></div><div class="cd">' + (r.source === 'sina' ? '今日 ' + fmt.pctRaw(x.pct, 1) + ' · 换手 ' + fmt.num(x.turnover, 2) + '% · 成交 ' + fmt.money(x.amount) + ' · PE ' + fmt.num(x.pe, 1) : '60日 ' + fmt.pctRaw(x.mom60, 1) + ' · 主力净占比 ' + (x.mainRatio != null ? fmt.pctRaw(x.mainRatio, 1) : '--') + ' · 量比 ' + fmt.num(x.volRatio, 1) + ' · PE ' + fmt.num(x.pe, 1)) + '</div></div><div class="rt"><div class="px">' + fmt.num(x.price) + '</div><div class="pc ' + cls(x.pct) + '">' + fmt.pctRaw(x.pct) + '</div></div></div>';
       });
       h += '</div><div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="btn sm blue" onclick="App.aiPick()">让 AI 解读这份名单</button><button class="btn sm" onclick="App.runPick()">刷新重算</button></div></div>';
     }

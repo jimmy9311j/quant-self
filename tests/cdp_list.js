@@ -1,0 +1,2 @@
+const http=require('http');
+http.get({host:'127.0.0.1',port:9333,path:'/json/list',headers:{Host:'localhost'}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>console.log(res.statusCode,b.slice(0,800)));}).on('error',e=>console.log('ERR',e.message));

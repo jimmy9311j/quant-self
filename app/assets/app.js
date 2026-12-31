@@ -29,7 +29,7 @@
   var SYS_PROMPT = '你是一位严谨的A股量化研究助手，服务于用户的自用量化模拟盘App。要求：1) 用简体中文，条理清楚，给数字和依据，不确定就明说；2) 只基于给出的真实数据做分析，不编造行情；3) 结论必须附带风险提示，不承诺收益；4) 不推荐具体买卖指令，只给研究视角与可验证的下一步；5) 回答控制在 400 字以内，除非用户要求展开。';
 
   var State = {
-    tab: 'home', snap: null, snapAt: 0, snapLoading: false, indices: null, quotes: {},
+    tab: 'templates', snap: null, snapAt: 0, snapLoading: false, indices: null, quotes: {},
     watch: store.get('watch', ['600519', '300750', '510300']),
     sel: { preset: 'momentum', topN: 20, result: null, loading: false },
     strat: {
@@ -39,7 +39,7 @@
       rotParams: { lookback: 20, hold: 2, ma: 200, rebal: 5 }, rotRun: null, rotLoading: false
     },
     paper: store.get('paper', null),
-    ai: store.get('ai', { baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', apiKey: '', temp: 0.4 }),
+    ai: store.get('ai', { baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', apiKey: '', temp: 0.4, session: '' }),
     chat: store.get('chat', []),
     aiBusy: false, trade: null
   };
@@ -225,6 +225,184 @@
     out = out.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
     out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
     return out;
+  }
+
+  /* ---------------- 页面：模板（选股标准 + 交易规则） ---------------- */
+  function TPL() { return (window.__TEMPLATES__ && window.__TEMPLATES__.templates) || []; }
+  function tplById(id) { return TPL().filter(function (t) { return t.id === id; })[0]; }
+  function drawSpark(cv, curve, color) {
+    if (!cv) return;
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 320, h = cv.clientHeight || 46;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+    var v = curve.map(function (c) { return c[1]; }); if (v.length < 2) return;
+    var mn = Math.min.apply(null, v), mx = Math.max.apply(null, v); if (mx === mn) mx = mn + 1;
+    var X = function (i) { return 1 + (w - 2) * i / (v.length - 1); }, Y = function (x) { return 4 + (h - 8) * (1 - (x - mn) / (mx - mn)); };
+    ctx.beginPath(); v.forEach(function (x, i) { if (i === 0) ctx.moveTo(X(i), Y(x)); else ctx.lineTo(X(i), Y(x)); });
+    ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.stroke();
+    ctx.lineTo(X(v.length - 1), h); ctx.lineTo(X(0), h); ctx.closePath();
+    var g = ctx.createLinearGradient(0, 0, 0, h); g.addColorStop(0, color === '#f0b90b' ? 'rgba(240,185,11,.20)' : 'rgba(31,184,106,.18)'); g.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = g; ctx.fill();
+  }
+  function ruleSummary(t) { return (t.rule_select[1] || t.rule_select[0]) + '；' + (t.rule_trade[0] || ''); }
+  function renderTemplates() {
+    var ts = TPL().slice().sort(function (a, b) { return b.metrics.cagr - a.metrics.cagr }); if (!ts.length) { $('#view').innerHTML = '<div class="empty">模板数据缺失</div>'; return; }
+    var D = window.__TEMPLATES__;
+    var h = '<div class="hero"><div class="hero-t">量化模板</div><div class="hero-s">选股标准 + 交易规则 = 一套模板<br>看回测比收益 · 按模板选今日股票 · 一键模拟</div></div>';
+    // 收益对比
+    h += '<div class="card cmp"><div class="row between" style="margin-bottom:4px"><b>收益对比</b><small class="muted">' + esc(D.start) + ' ~ ' + esc(D.updated) + ' · 含成本</small></div>';
+    h += '<div class="cmp-head"><span>模板</span><span>年化</span><span>回撤</span><span>夏普</span></div>';
+    ts.forEach(function (t, i) {
+      h += '<div class="cmp-row" onclick="App.openTemplate(\'' + t.id + '\')"><span class="cmp-name"><i class="cmp-rank ' + (i === 0 ? 'top' : '') + '">' + (i + 1) + '</i>' + esc(t.name) + '</span><span class="' + cls(t.metrics.cagr) + '"><b>' + fmt.pct(t.metrics.cagr, 1) + '</b></span><span class="down">' + fmt.pct(t.metrics.mdd, 1) + '</span><span>' + fmt.num(t.metrics.sharpe, 2) + '</span></div>';
+    });
+    h += '<div class="muted tiny" style="margin-top:6px">同区间 沪深300ETF 买入持有 ' + fmt.pct(ts[0].metrics.benchReturn, 1) + ' · 历史回测不代表未来</div></div>';
+    // 模板卡片
+    ts.forEach(function (t) {
+      var up = t.metrics.cagr >= 0;
+      h += '<div class="tcard" onclick="App.openTemplate(\'' + t.id + '\')">' +
+        '<div class="row between" style="align-items:flex-start"><div class="tcard-l"><div class="tname">' + esc(t.name) + '<span class="ttag ' + (t.readonly ? 'gold' : '') + '">' + esc(t.tag) + '</span></div><div class="tdesc">' + esc(t.desc) + '</div></div><div class="tret ' + cls(t.metrics.cagr) + '">' + fmt.pct(t.metrics.cagr, 1) + '<small>年化</small></div></div>' +
+        '<canvas class="tspark" data-tpl="' + t.id + '"></canvas>' +
+        '<div class="tstats"><span>最大回撤 <b class="down">' + fmt.pct(t.metrics.mdd, 1) + '</b></span><span>夏普 <b>' + fmt.num(t.metrics.sharpe, 2) + '</b></span>' + (t.metrics.winRate != null ? '<span>胜率 <b>' + Math.round(t.metrics.winRate * 100) + '%</b></span>' : '<span>12年 <b>10</b> 年正收益</span>') + '</div>' +
+        '<div class="trule"><span>选</span>' + esc((t.rule_select[t.rule_select.length - 1] || t.rule_select[0]).slice(0, 40)) + '<br><span>做</span>' + esc(t.rule_trade[0] + ' · ' + (t.rule_trade[1] || t.rule_trade[2])) + '</div>' +
+        '</div>';
+    });
+    h += '<div class="disclaimer">回测用本地历史日线按规则逐日撮合：含佣金、印花税、滑点与涨跌停/停牌约束；股票模板在沪深300成分股内选股，ETF 模板在 7 只 ETF 内轮动。历史回测不预示未来收益。</div>';
+    $('#view').innerHTML = h;
+    ts.forEach(function (t) { drawSpark(document.querySelector('.tspark[data-tpl="' + t.id + '"]'), t.curve, t.metrics.cagr >= 0 ? '#f0b90b' : '#1fb86a'); });
+  }
+  function drawTplChart(cv, curve) {
+    if (!cv) return;
+    var v0 = curve[0][1], b0 = null; for (var i = 0; i < curve.length; i++) { if (curve[i][2] != null) { b0 = curve[i][2]; break; } }
+    var strat = curve.map(function (c) { return c[1] / v0 * 100; });
+    var bench = curve.map(function (c) { return c[2] != null && b0 ? c[2] / b0 * 100 : null; });
+    drawLines(cv, [{ values: bench, color: '#8a95a8', width: 1.2 }, { values: strat, color: '#f0b90b', fill: true }], { labels: curve.map(function (c) { return c[0]; }) });
+  }
+  function openTemplate(id) {
+    var t = tplById(id); if (!t) return; var m = t.metrics;
+    var h = '<h2><span>' + esc(t.name) + ' <span class="ttag ' + (t.readonly ? 'gold' : '') + '">' + esc(t.tag) + '</span></span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
+    h += '<div class="note" style="margin-bottom:10px">' + esc(t.desc) + '</div>';
+    h += '<div class="rblock"><div class="rblock-t">选股标准</div><ol class="rlist">' + t.rule_select.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ol></div>';
+    h += '<div class="rblock"><div class="rblock-t">交易规则</div><ol class="rlist">' + t.rule_trade.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ol></div>';
+    h += '<div class="grid4">' +
+      '<div class="stat"><div class="k">总收益</div><div class="v ' + cls(m.totalReturn) + '">' + fmt.pct(m.totalReturn, 0) + '</div></div>' +
+      '<div class="stat"><div class="k">年化</div><div class="v ' + cls(m.cagr) + '">' + fmt.pct(m.cagr, 1) + '</div></div>' +
+      '<div class="stat"><div class="k">最大回撤</div><div class="v down">' + fmt.pct(m.mdd, 1) + '</div></div>' +
+      '<div class="stat"><div class="k">夏普</div><div class="v">' + fmt.num(m.sharpe, 2) + '</div></div>' +
+      (m.winRate != null ? '<div class="stat"><div class="k">胜率</div><div class="v">' + Math.round(m.winRate * 100) + '%</div></div><div class="stat"><div class="k">交易次数</div><div class="v">' + m.trades + '</div></div>' : '<div class="stat"><div class="k">正收益年份</div><div class="v">10 / 12</div></div><div class="stat"><div class="k">口径</div><div class="v sm">含杠杆</div></div>') +
+      '<div class="stat"><div class="k">沪深300ETF</div><div class="v ' + cls(m.benchReturn) + '">' + fmt.pct(m.benchReturn, 1) + '</div></div>' +
+      '</div>';
+    h += '<canvas id="tplChart" class="chart" style="margin-top:10px"></canvas><div class="row between small muted" style="margin-top:2px"><span><span style="color:#f0b90b">━</span> ' + esc(t.name) + '</span><span><span style="color:#8a95a8">━</span> 沪深300ETF</span></div>';
+    h += '<div class="note" style="margin-top:6px">' + esc(m.start) + ' ~ ' + esc(m.end) + (t.note ? ' · ' + esc(t.note) : '') + '</div>';
+    if (t.readonly) {
+      h += '<div class="disclaimer" style="margin-top:10px">这是研究组验证过的组合（含杠杆与融资成本），App 内不复算、也不生成每日信号；想看同类 ETF 轮动的可执行版本，选「ETF 动量轮动」。</div>';
+    } else {
+      h += '<button class="btn gold block" style="margin-top:12px" onclick="App.openTemplateSignals(\'' + t.id + '\')">看它今天选什么（' + esc(D_U_NAME(t)) + '）</button>';
+    }
+    h += '<div class="row" style="margin-top:8px"><button class="btn block" onclick="App.closeSheet()">关闭</button></div>';
+    openSheet(h);
+    drawTplChart($('#tplChart'), t.curve);
+  }
+  function D_U_NAME(t) { return t.universe === 'etf7' ? 'ETF 池' : '沪深300 成分股'; }
+  function closeTsig() { var el = $('#tsig'); if (el) el.classList.remove('open'); document.body.style.overflow = ''; }
+  function openTemplateSignals(id) {
+    var t = tplById(id); if (!t || t.readonly) return;
+    closeSheet();
+    State.tsig = { id: id, loading: true, list: [], err: '', prog: '' };
+    var el = $('#tsig'); el.classList.add('open'); document.body.style.overflow = 'hidden';
+    renderTsig();
+    var key = id + '_' + todayStr();
+    var cache = State.tsigCache || (State.tsigCache = {});
+    if (cache[key]) { State.tsig.loading = false; State.tsig.list = cache[key]; renderTsig(); return; }
+    computeTemplateSignals(t).then(function (list) {
+      cache[key] = list; State.tsig.loading = false; State.tsig.list = list; State.tsig.at = Date.now(); renderTsig();
+    }).catch(function (e) { State.tsig.loading = false; State.tsig.err = e.message; renderTsig(); });
+  }
+  function computeTemplateSignals(t) {
+    var U = window.__TEMPLATES__;
+    if (t.id === 'etf_rot') {
+      var etfs = [['510300', '沪深300ETF'], ['510500', '中证500ETF'], ['159915', '创业板ETF'], ['518880', '黄金ETF'], ['510050', '上证50ETF'], ['512100', '中证1000ETF'], ['588000', '科创50ETF']];
+      return httpGetBatch(etfs.map(function (e) { return klineUrl(e[0]); })).then(function (texts) {
+        var sig = [];
+        etfs.forEach(function (e, i) {
+          var bars = parseKline(texts[i]); if (bars.length < 201) return;
+          var cl = bars.map(function (b) { return b.c; }), n = cl.length, last = cl[n - 1];
+          var mom = last / cl[n - 21] - 1, ma = 0; for (var k = n - 200; k < n; k++) ma += cl[k]; ma /= 200;
+          if (last > ma && mom > 0) sig.push({ code: e[0], name: e[1], price: last, score: mom, note: '20日 ' + fmt.pct(mom, 1) + ' · MA200 ' + fmt.num(ma, 3) });
+        });
+        sig.sort(function (a, b) { return b.score - a.score; });
+        return sig.slice(0, 2);
+      });
+    }
+    var uni = U.universe || [];
+    var nameMap = {}; uni.forEach(function (u) { nameMap[u.code] = u.name; });
+    return httpGetBatch(uni.map(function (u) { return klineUrl(u.code); })).then(function (texts) {
+      var sig = [];
+      uni.forEach(function (u, i) {
+        var bars = parseKline(texts[i]); var n = bars.length; if (n < 61) return;
+        var cl = bars.map(function (b) { return b.c; });
+        var last = cl[n - 1], ma20 = 0, ma60 = 0;
+        for (var k = n - 20; k < n; k++) ma20 += cl[k]; ma20 /= 20;
+        for (var k2 = n - 60; k2 < n; k2++) ma60 += cl[k2]; ma60 /= 60;
+        var mom60 = last / cl[n - 61] - 1;
+        var s = 0, s2 = 0, cnt = 0; for (var k3 = n - 59; k3 < n; k3++) { var r = cl[k3] / cl[k3 - 1] - 1; s += r; s2 += r * r; cnt++; }
+        var mean = s / cnt, vol60 = Math.sqrt(Math.max(0, s2 / cnt - mean * mean) * 244);
+        var hi60 = -1; for (var k4 = n - 61; k4 < n - 1; k4++) if (bars[k4].h > hi60) hi60 = bars[k4].h;
+        var amt20 = 0; for (var k5 = n - 20; k5 < n; k5++) amt20 += (bars[k5].amt || 0); amt20 /= 20;
+        var ok = amt20 > 5e7;
+        if (t.id === 'trend') ok = ok && last > ma20 && ma20 > ma60 && mom60 > 0;
+        else if (t.id === 'lowvol') ok = ok && last > ma60 && vol60 > 0;
+        else if (t.id === 'breakout') ok = ok && last > hi60 && last > ma20;
+        if (!ok) return;
+        sig.push({ code: u.code, name: nameMap[u.code] || u.code, price: last, score: t.id === 'lowvol' ? -vol60 : mom60, note: t.id === 'lowvol' ? ('60日波动率 ' + (vol60 * 100).toFixed(1) + '% · 60日 ' + fmt.pct(mom60, 1) + ' · MA60 ' + fmt.num(ma60)) : ('60日 ' + fmt.pct(mom60, 1) + ' · MA20 ' + fmt.num(ma20) + ' · MA60 ' + fmt.num(ma60)) });
+      });
+      sig.sort(function (a, b) { return b.score - a.score; });
+      return sig.slice(0, t.hold || 5);
+    });
+  }
+  function renderTsig() {
+    var s = State.tsig, el = $('#tsig'); if (!s || !el) return;
+    var t = tplById(s.id) || {};
+    var h = '<div class="kbar"><button class="icon-btn" onclick="App.closeTsig()">✕</button><div class="ktitle"><b>' + esc(t.name) + '</b> <span class="muted small">今日选股 · ' + todayStr() + '</span></div><button class="btn sm" onclick="App.reloadTsig()">重算</button></div>';
+    h += '<div class="tsig-rule small muted">' + esc((t.rule_select || []).slice(1).join(' · ')) + '　|　' + esc(t.rule_trade && t.rule_trade[0]) + ' · ' + esc(t.rule_trade && t.rule_trade[2]) + '</div>';
+    if (s.loading) h += '<div class="empty" style="padding:80px 0"><span class="spinner"></span> 正在拉取' + (s.id === 'etf_rot' ? ' 7 只 ETF ' : ' 300 只沪深300成分股 ') + '日K并按模板规则计算…<div class="note" style="margin-top:8px">首次约 10～30 秒，结果当天缓存</div></div>';
+    else if (s.err) h += '<div class="empty">计算失败：' + esc(s.err) + '</div>';
+    else if (!s.list.length) h += '<div class="empty">今天没有股票满足这套模板的条件 → 按规则应当空仓等待。</div>';
+    else {
+      h += '<div class="card" style="padding:10px 12px"><div class="row between"><b>今日筛出 ' + s.list.length + ' 只</b><small class="muted">' + (s.id === 'etf_rot' ? 'ETF 池' : '沪深300 成分股') + ' · 按评分排序</small></div><div class="list">';
+      s.list.forEach(function (x, i) {
+        h += '<div class="item" onclick="App.openStock(\'' + x.code + '\')"><div class="rank ' + (i < 3 ? 'top' : '') + '">' + (i + 1) + '</div><div class="mid"><div class="nm">' + esc(x.name) + ' <span class="cd">' + x.code + '</span></div><div class="cd">' + esc(x.note) + '</div></div><div class="rt"><div class="px">' + fmt.num(x.price) + '</div></div></div>';
+      });
+      h += '</div></div>';
+      h += '<button class="btn gold block" onclick="App.paperBuyBasket()">模拟等权买入这 ' + s.list.length + ' 只（各 ' + (100 / s.list.length).toFixed(1) + '%）</button>';
+      h += '<div class="note" style="margin-top:8px">买入后按模板规则跟踪：' + esc((t.rule_trade || []).slice(2).join('；')) + '。下次调仓约为 ' + (t.rebal || 5) + ' 个交易日后。</div>';
+    }
+    h += '<div class="row" style="margin-top:10px"><button class="btn block" onclick="App.closeTsig()">返回</button></div>';
+    el.innerHTML = h;
+  }
+  function reloadTsig() { if (!State.tsig) return; State.tsigCache = {}; var id = State.tsig.id; openTemplateSignals(id); }
+  function paperBuyBasket() {
+    var s = State.tsig; if (!s || !s.list.length) return;
+    var p = State.paper; if (!p) { toast('先去「模拟盘」创建账户（默认 10 万）'); return; }
+    var list = s.list;
+    openSheet('<div class="empty"><span class="spinner"></span> 获取行情并模拟买入…</div>');
+    API.quotes(list.map(function (x) { return x.code; })).then(function (m) {
+      var done = 0, fail = 0, budget = p.cash / list.length;
+      list.forEach(function (x) {
+        var q = m[x.code]; if (!q || !(q.price > 0)) { fail++; return; }
+        var price = q.price, qty = Math.floor(budget / (price * 1.0003) / 100) * 100;
+        var amt = qty * price, fee = C.buyFee(amt);
+        while (qty >= 100 && amt + fee > p.cash + 1e-6) { qty -= 100; amt = qty * price; fee = C.buyFee(amt); }
+        if (qty < 100) { fail++; return; }
+        p.cash -= amt + fee;
+        var pos = p.positions.filter(function (z) { return z.code === x.code; })[0];
+        if (pos) { var nq = pos.qty + qty; pos.cost = (pos.cost * pos.qty + amt + fee) / nq; pos.qty = nq; pos.last = price; pos.prevClose = q.prevClose; }
+        else p.positions.push({ code: x.code, name: q.name, qty: qty, cost: (amt + fee) / qty, avail: 0, availDate: todayStr(), last: price, prevClose: q.prevClose });
+        p.trades.unshift({ t: nowTime(), code: x.code, name: q.name, side: 'buy', price: price, qty: qty, amt: amt, fee: fee, pnl: null });
+        done++;
+      });
+      if (p.trades.length > 300) p.trades.length = 300;
+      recordEquity(); savePaper(); closeSheet(); closeTsig(); State.tab = 'paper'; renderTab();
+      toast('已按模板模拟买入 ' + done + ' 只' + (fail ? '，' + fail + ' 只因资金/行情不足未买' : ''));
+    }).catch(function (e) { closeSheet(); toast('买入失败：' + e.message); });
   }
 
   /* ---------------- 页面：行情 ---------------- */
@@ -537,7 +715,7 @@
   }
   function parseKline(t) {
     if (!t) return [];
-    try { var j = JSON.parse(t); var ks = (j.data && j.data.klines) || []; return ks.map(function (s) { var a = s.split(','); return { d: a[0], o: num(a[1]), c: num(a[2]), h: num(a[3]), l: num(a[4]), v: num(a[5]) }; }).filter(function (b) { return b.o > 0 && b.c > 0; }); } catch (e) { return []; }
+    try { var j = JSON.parse(t); var ks = (j.data && j.data.klines) || []; return ks.map(function (s) { var a = s.split(','); return { d: a[0], o: num(a[1]), c: num(a[2]), h: num(a[3]), l: num(a[4]), v: num(a[5]), amt: num(a[6]) }; }).filter(function (b) { return b.o > 0 && b.c > 0; }); } catch (e) { return []; }
   }
   function enrichCandidates(cands, preset, topN, basePool) {
     return httpGetBatch(cands.map(function (x) { return klineUrl(x.code); })).then(function (texts) {
@@ -952,10 +1130,22 @@
     if (State.lastStock) { var ls = State.lastStock; parts.push('【刚刚查看的个股】' + ls.name + '(' + ls.code + ') 现价 ' + fmt.num(ls.price) + ' 今日' + fmt.pctRaw(ls.pct) + ' 60日' + fmt.pctRaw(ls.mom60, 1) + ' MA5 ' + fmt.num(ls.ma5) + ' MA20 ' + fmt.num(ls.ma20) + ' MA60 ' + fmt.num(ls.ma60) + ' PE ' + fmt.num(ls.pe, 1) + ' PB ' + fmt.num(ls.pb, 2) + (ls.recent ? '；近20日收盘（自 ' + ls.recentFrom + '）：' + ls.recent.map(function (v) { return fmt.num(v, 2); }).join(' → ') : '')); }
     return parts.join('\n');
   }
+  function newAiSession() {
+    var r = '';
+    try { if (window.crypto && window.crypto.randomUUID) r = window.crypto.randomUUID().replace(/-/g, '').slice(0, 24); } catch (e) { r = ''; }
+    if (!r) r = Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+    return r;
+  }
+  function aiHeaders(ai) {
+    var h = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ai.apiKey };
+    // 仅 OpenCode 系中转需要会话头（总控确认 amr-link 中转不需要，带上反而可能干扰）
+    if (/opencode\.ai/.test(ai.baseUrl || '')) { if (!ai.session) ai.session = newAiSession(); h['x-opencode-session'] = ai.session; }
+    return h;
+  }
   function callAI(msgs) {
     var ai = State.ai;
     var body = JSON.stringify({ model: ai.model, messages: msgs, temperature: Number(ai.temp) || 0.4, stream: false });
-    return httpPost(aiEndpoint(), { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ai.apiKey }, body).then(function (t) {
+    return httpPost(aiEndpoint(), aiHeaders(ai), body).then(function (t) {
       var j; try { j = JSON.parse(t); } catch (e) { throw new Error('返回异常：' + String(t).slice(0, 120)); }
       if (j.__err) throw new Error(j.__err + (j.__body ? ' ' + j.__body : ''));
       if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
@@ -974,7 +1164,7 @@
       h += '<button class="btn gold block" onclick="App.saveAI()">保存并开始</button><button class="btn block" style="margin-top:8px" onclick="App.testAI()">测试连接</button>';
       h += '<div class="note" style="margin-top:8px">DeepSeek：地址填 https://api.deepseek.com 或 https://api.deepseek.com/v1 都行，模型 deepseek-chat。地址与 Key 只存在这台手机本地，不会进代码库。没有 Key 也可以只用行情/选股/回测/模拟盘。</div></div>';
     } else {
-      h += '<div class="card" style="padding:8px 12px"><div class="row between"><span class="small muted">模型：' + esc(ai.model) + ' · ' + esc(ai.baseUrl.replace(/^https?:\/\//, '')) + '</span><span><button class="btn sm" onclick="App.openSettings()">修改</button> <button class="btn sm" onclick="App.clearChat()">清空</button></span></div></div>';
+      h += '<div class="card" style="padding:8px 12px"><div class="row between"><span class="small muted">模型：' + esc(ai.model) + (ai.builtin ? '（内置）' : '') + ' · ' + esc(ai.baseUrl.replace(/^https?:\/\//, '')) + '</span><span><button class="btn sm" onclick="App.openSettings()">修改</button> <button class="btn sm" onclick="App.clearChat()">清空</button></span></div></div>';
       h += '<div class="card" id="chatBox">';
       if (!State.chat.length) h += '<div class="note">问它任何关于选股、策略、模拟盘的问题。每次提问会自动附上 App 里最新的行情、选股名单、回测与模拟盘数据。</div>';
       State.chat.forEach(function (m) { h += '<div class="msg ' + m.role + '"><div class="bub">' + (m.role === 'assistant' ? mdLite(m.content) : esc(m.content)) + '</div></div>'; });
@@ -1015,7 +1205,7 @@
     if (State.tab === 'ai') renderAI(); else { State.tab = 'ai'; renderTab(); }
     var msgs = [{ role: 'system', content: SYS_PROMPT + '\n\n以下是 App 里此刻的真实数据快照（只可据此分析，不要编造）：\n' + buildContext() }];
     State.chat.slice(-8).forEach(function (m) { if (m.role === 'user' || m.role === 'assistant') msgs.push({ role: m.role, content: m.content }); });
-    var ai = State.ai, headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ai.apiKey };
+    var ai = State.ai, headers = aiHeaders(ai);
     if (window.Q && window.Q.httpPostStream) {
       // 安卓桥接流式输出（SSE）：模型吐一个字，页面更新一次
       window.__aiDelta = function (txt) {
@@ -1075,13 +1265,14 @@
   }
 
   /* ---------------- 路由 ---------------- */
-  var TITLES = { home: '行情', pick: '选股', strat: '策略回测', paper: '模拟盘', ai: 'AI 助手' };
+  var TITLES = { templates: '模板', home: '行情', pick: '选股', strat: '策略回测', paper: '模拟盘', ai: 'AI 助手' };
   function renderTab() {
     var t = State.tab;
     Array.prototype.forEach.call(document.querySelectorAll('#tabbar button'), function (b) { b.classList.toggle('on', b.getAttribute('data-tab') === t); });
     $('#pageTitle').textContent = TITLES[t];
     window.scrollTo(0, 0);
-    if (t === 'home') { renderHome(); loadHome(); }
+    if (t === 'templates') renderTemplates();
+    else if (t === 'home') { renderHome(); loadHome(); }
     else if (t === 'pick') renderPick();
     else if (t === 'strat') renderStrat();
     else if (t === 'paper') { loadPaper(); renderPaper(); if (State.paper) refreshPaper(false); }
@@ -1089,7 +1280,8 @@
   }
   function tab(t) { if (State.tab === t) return; State.tab = t; renderTab(); }
   function refresh() {
-    if (State.tab === 'home') { State.snapAt = 0; loadSnapshot(true).then(function () { if (State.tab === 'home') renderHome(); }).catch(function (e) { toast(e.message); }); loadHome(); }
+    if (State.tab === 'templates') { renderTemplates(); toast('已刷新'); }
+    else if (State.tab === 'home') { State.snapAt = 0; loadSnapshot(true).then(function () { if (State.tab === 'home') renderHome(); }).catch(function (e) { toast(e.message); }); loadHome(); }
     else if (State.tab === 'pick') runPick();
     else if (State.tab === 'strat') { if (State.strat.mode === 'single') runSingle(); else runRot(); }
     else if (State.tab === 'paper') refreshPaper(true);
@@ -1128,6 +1320,11 @@
     State.paper = loadPaper();
     State.pf = { loading: false, run: null };
     State.sel.hist = store.get('pickHist', []);
+    // 构建时注入的自用中转配置（仅自用 APK 有；源码仓库/公开 Release 不含密钥）
+    var bi = window.__QUANT_BUILTIN_AI__;
+    if (!State.ai.apiKey && bi && bi.apiKey) {
+      State.ai.baseUrl = bi.baseUrl; State.ai.model = bi.model; State.ai.apiKey = bi.apiKey; State.ai.session = bi.session || newAiSession(); State.ai.builtin = true;
+    }
     renderTab();
     $('#btnRefresh').onclick = refresh;
     $('#btnSettings').onclick = openSettings;
@@ -1137,8 +1334,9 @@
   }
   window.onAndroidBack = function () {
     var kv = $('#kline'); if (kv && kv.classList.contains('open')) { closeKline(); return true; }
+    var tg = $('#tsig'); if (tg && tg.classList.contains('open')) { closeTsig(); return true; }
     if ($('#mask').classList.contains('open')) { closeSheet(); return true; }
-    if (State.tab !== 'home') { State.tab = 'home'; renderTab(); return true; }
+    if (State.tab !== 'templates') { State.tab = 'templates'; renderTab(); return true; }
     return false;
   };
   window.App = {
@@ -1147,9 +1345,10 @@
     setPreset: function (k) { State.sel.preset = k; renderPick(); }, setTopN: function (n) { State.sel.topN = n; renderPick(); }, runPick: runPick, aiPick: aiPick,
     openPickHist: openPickHist, delPickHist: delPickHist, runPortfolio: runPortfolio, openUrl: openUrl,
     openKline: openKline, closeKline: closeKline, setKlt: setKlt, setInd: setInd,
+    openTemplate: openTemplate, openTemplateSignals: openTemplateSignals, closeTsig: closeTsig, reloadTsig: reloadTsig, paperBuyBasket: paperBuyBasket,
     stratMode: function (m) { State.strat.mode = m; renderStrat(); }, syncStratCode: syncStratCode, stratChanged: stratChanged, runSingle: runSingle, runRot: runRot, aiStrat: aiStrat, aiRot: aiRot,
     paperInit: paperInit, paperConfirmReset: paperConfirmReset, paperReset: paperReset, refreshPaper: refreshPaper, openTrade: openTrade, lookupTrade: lookupTrade, relookupTrade: relookupTrade, tradeQtyInput: tradeQtyInput, tradeQuick: tradeQuick, confirmTrade: confirmTrade,
-    saveAI: saveAI, testAI: testAI, clearChat: clearChat, aiSend: function () { var el = $('#aiInput'); var v = el ? el.value : ''; if (el) el.value = ''; sendAI(v); }, aiAsk: aiAsk,
+    saveAI: saveAI, testAI: testAI, clearChat: clearChat, aiApi: { endpoint: aiEndpoint, headers: aiHeaders, call: callAI }, aiSend: function () { var el = $('#aiInput'); var v = el ? el.value : ''; if (el) el.value = ''; sendAI(v); }, aiAsk: aiAsk,
     aiInput: function (el) { el.style.height = 'auto'; el.style.height = Math.min(120, el.scrollHeight) + 'px'; }
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();

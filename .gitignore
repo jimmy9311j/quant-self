@@ -4,3 +4,4 @@ tests/e2e_out.txt
 tests/e2e_err.txt
 keystore/
 *.log
+dist/*.apk

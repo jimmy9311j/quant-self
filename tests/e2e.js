@@ -34,7 +34,7 @@ function klineFixture(url) {
   let s = seed + 7; const rnd = () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; };
   const n = klt === '101' ? 500 : (klt === '102' ? 220 : 72); const stepDays = klt === '101' ? 1 : (klt === '102' ? 7 : 30);
   let p = 5 + (seed % 50); const out = []; const end = Date.UTC(2026, 11, 31);
-  for (let i = n - 1; i >= 0; i--) { const d = new Date(end - i * stepDays * 86400000).toISOString().slice(0, 10); const chg = (rnd() - 0.48) * 0.06; const o = p; const c = Math.max(0.5, p * (1 + chg)); const h = Math.max(o, c) * (1 + rnd() * 0.02); const l = Math.min(o, c) * (1 - rnd() * 0.02); const v = Math.round(10000 + rnd() * 500000); out.push(d + ',' + o.toFixed(2) + ',' + c.toFixed(2) + ',' + h.toFixed(2) + ',' + l.toFixed(2) + ',' + v + ',' + (v * c).toFixed(0)); p = c; }
+  for (let i = n - 1; i >= 0; i--) { const d = new Date(end - i * stepDays * 86400000).toISOString().slice(0, 10); const chg = (rnd() - 0.48) * 0.06; const o = p; const c = Math.max(0.5, p * (1 + chg)); const h = Math.max(o, c) * (1 + rnd() * 0.02); const l = Math.min(o, c) * (1 - rnd() * 0.02); const v = Math.round(8000000 + rnd() * 30000000); out.push(d + ',' + o.toFixed(2) + ',' + c.toFixed(2) + ',' + h.toFixed(2) + ',' + l.toFixed(2) + ',' + v + ',' + (v * c).toFixed(0)); p = c; }
   return JSON.stringify({ rc: 0, data: { code: secid, klines: out } });
 }
 function clistPage(pn) { return JSON.stringify({ rc: 0, data: { total: SNAP.length, diff: SNAP.slice((pn - 1) * 100, pn * 100) } }); }

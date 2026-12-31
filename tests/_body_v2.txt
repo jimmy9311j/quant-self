@@ -1,0 +1,82 @@
+(async () => {
+  await new Promise(r => server.listen(PORT, r));
+  const browser = await chromium.launch({ executablePath: EDGE, headless: true });
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'zh-CN' });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', e => errors.push('pageerror: ' + e.message));
+  page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
+  const shot = async (n) => page.screenshot({ path: path.join(SHOTS, n + '.png') });
+  global.__page = page; global.__errors = errors; global.__shot = shot;
+
+  await page.goto('http://127.0.0.1:' + PORT + '/', { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.tcard', { timeout: 30000 });
+  const cards = await page.locator('.tcard').count();
+  const cmps = await page.locator('.cmp-row').count();
+  ok('模板首页-5张模板卡与收益对比表', cards === 5 && cmps === 5, 'cards=' + cards + ' cmp=' + cmps);
+  const homeText = await page.locator('#view').innerText();
+  ok('模板首页-含研究验证的稳定版20%', /稳定版 20%/.test(homeText) && /收益对比/.test(homeText));
+  await shot('v2_01_templates');
+
+  await page.click('.tcard:has-text("低波稳健")');
+  await page.waitForSelector('#mask.open #tplChart', { timeout: 15000 });
+  const sheetText = await page.locator('#sheet').innerText();
+  ok('模板详情-选股标准+交易规则+回测图', sheetText.includes('选股标准') && sheetText.includes('交易规则') && sheetText.includes('最大回撤'), '');
+  await shot('v2_02_template_detail');
+  await page.click('#mask.open .icon-btn');
+
+  await page.click('#tabbar button[data-tab="paper"]');
+  await page.click('button:has-text("创建模拟账户")');
+  await page.waitForFunction(() => document.body.innerText.includes('可用现金'), null, { timeout: 10000 });
+
+  await page.click('#tabbar button[data-tab="templates"]');
+  await page.waitForSelector('.tcard');
+  await page.click('.tcard:has-text("低波稳健")');
+  await page.waitForSelector('#mask.open button:has-text("看它今天选什么")', { timeout: 10000 });
+  await page.click('#mask.open button:has-text("看它今天选什么")');
+  await page.waitForSelector('#tsig.open', { timeout: 10000 });
+  await page.waitForFunction(() => /今日筛出|没有股票满足|计算失败/.test(document.querySelector('#tsig').innerText), null, { timeout: 60000 });
+  const tsigText = await page.locator('#tsig').innerText();
+  ok('今日选股-按模板规则筛出名单', /今日筛出/.test(tsigText), tsigText.replace(/\n/g, ' ').slice(40, 150));
+  await shot('v2_03_signals');
+  await page.click('#tsig button:has-text("模拟等权买入")');
+  await sleep(1500);
+  const paper1 = await page.evaluate(() => JSON.parse(localStorage.getItem('quant_paper')));
+  ok('模拟盘-按模板一键等权买入', paper1 && paper1.positions.length >= 1 && paper1.trades.length >= 1, 'pos=' + (paper1 ? paper1.positions.length : 0) + ' cash=' + (paper1 ? paper1.cash.toFixed(0) : ''));
+  await shot('v2_04_paper_after_buy');
+
+  await page.click('#tabbar button[data-tab="home"]');
+  await page.waitForFunction(() => document.body.innerText.includes('贵州茅台'), null, { timeout: 30000 });
+  await page.click('.item:has-text("贵州茅台")');
+  await page.waitForSelector('#mask.open #stkChart', { timeout: 20000 });
+  await page.click('#mask.open button:has-text("K线·指标")');
+  await page.waitForSelector('#kline.open #kchart', { timeout: 20000 });
+  await page.waitForFunction(() => { const e = document.querySelector('#klegend'); return e && e.textContent.includes('MA5') && e.textContent.includes('DIF'); }, null, { timeout: 30000 });
+  ok('K线-日K：蜡烛+均线+成交量+MACD', true, (await page.locator('#klegend').innerText()).replace(/\n/g, ' ').slice(0, 70));
+  await shot('v2_05_kline');
+  await page.click('#kline .chip:has-text("周K")');
+  await page.waitForFunction(() => { const s = document.querySelector('#kstats'), l = document.querySelector('#klegend'); return s && /根K线/.test(s.textContent) && l && l.textContent.includes('MA5'); }, null, { timeout: 30000 });
+  await page.click('#kline .chip:has-text("KDJ")');
+  await page.waitForFunction(() => { const e = document.querySelector('#klegend'); return e && e.textContent.includes('J '); }, null, { timeout: 10000 });
+  ok('K线-周K + KDJ切换', true);
+  await page.click('#kline .kbar .icon-btn');
+  await page.click('#mask.open .icon-btn');
+
+  await page.evaluate(() => { const s = window.__state.ai; s.baseUrl = 'http://127.0.0.1:' + location.port + '/mockai'; s.apiKey = 'sk-test'; s.model = 'mock'; });
+  await page.click('#tabbar button[data-tab="ai"]');
+  await page.fill('#aiInput', '请解读今日选股');
+  await page.click('button:has-text("发送")');
+  await page.waitForFunction(() => document.body.innerText.includes('测试回复'), null, { timeout: 15000 });
+  ok('AI-调用链路与上下文注入', (await page.locator('#view').innerText()).includes('上下文已附'));
+  await shot('v2_06_ai');
+
+  ok('全程无JS报错', errors.length === 0, errors.slice(0, 3).join(' | '));
+  console.log(results.join('\n'));
+  await browser.close(); server.close();
+  process.exit(process.exitCode || 0);
+})().catch(async e => {
+  console.error('E2E ERROR', e.message);
+  console.log(results.join('\n'));
+  try { console.log('PAGE ERRORS:\n' + (global.__errors || []).slice(0, 8).join('\n')); await global.__shot('zz_fail'); console.log('VIEW TEXT:', (await global.__page.locator('#view').innerText()).slice(0, 300).replace(/\n/g, ' ')); } catch (_) {}
+  process.exit(1);
+});

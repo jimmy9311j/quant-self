@@ -40,6 +40,15 @@ Copy-Item -Recurse "$app\res" "$stage\res"
 Copy-Item -Recurse "$app\src" "$stage\src"
 Copy-Item "$app\AndroidManifest.xml" "$stage\AndroidManifest.xml"
 Copy-Item "$app\assets\*" "$stage\assets\" -Force
+# 自用版：若环境里有中转 API 配置，则在构建阶段注入 builtin_ai.js（只进 APK，不进源码库）
+$relayKey = $env:DSH_SECRET_RELAY_AI_CONFIG
+if ($relayKey) {
+    $builtin = @{ baseUrl = "https://amr-link.open-design.ai/v1"; model = "deepseek-v4.1-flash"; apiKey = $relayKey.Trim(); session = ([guid]::NewGuid().ToString("N").Substring(0, 24)) } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText("$stage\assets\builtin_ai.js", "window.__QUANT_BUILTIN_AI__ = $builtin;", (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "[builtin_ai] relay AI config injected into APK (key not printed)"
+} else {
+    Write-Host "[builtin_ai] no relay secret in env; builtin_ai.js left empty"
+}
 Copy-Item $platform "$stage\android.jar"
 $platform = Join-Path $stage "android.jar"
 

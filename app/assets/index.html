@@ -17,18 +17,20 @@
   </header>
   <main id="view"></main>
   <nav id="tabbar">
-    <button data-tab="home" class="on" onclick="App.tab('home')"><i>📈</i><span>行情</span></button>
-    <button data-tab="pick" onclick="App.tab('pick')"><i>🎯</i><span>选股</span></button>
-    <button data-tab="strat" onclick="App.tab('strat')"><i>🧪</i><span>策略</span></button>
+    <button data-tab="templates" class="on" onclick="App.tab('templates')"><i>🧩</i><span>模板</span></button>
+    <button data-tab="home" onclick="App.tab('home')"><i>📈</i><span>行情</span></button>
     <button data-tab="paper" onclick="App.tab('paper')"><i>💰</i><span>模拟盘</span></button>
     <button data-tab="ai" onclick="App.tab('ai')"><i>🤖</i><span>AI</span></button>
   </nav>
 </div>
+<div id="tsig" class="kline-view"></div>
 <div id="kline" class="kline-view"></div>
 <div id="updateBar" class="update-bar"></div>
 <div id="mask" onclick="App.closeSheet()"><div id="sheet" onclick="event.stopPropagation()"></div></div>
 <div id="toast"></div>
+<script src="templates_data.js"></script>
 <script src="core.js"></script>
+<script src="builtin_ai.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

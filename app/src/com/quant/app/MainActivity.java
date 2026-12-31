@@ -32,7 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 public class MainActivity extends Activity {
-    private static final String VERSION = "1.2.0";
+    private static final String VERSION = "2.0.0";
     private WebView web;
 
     @Override

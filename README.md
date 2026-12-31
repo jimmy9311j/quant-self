@@ -16,13 +16,13 @@
 
 ## 安装（安卓 7.0+）
 
-APK：`dist/QuantSelf-v1.0.0.apk`（已通过 adb 推到手机 `/sdcard/Download/`，也可用下面的命令重新推送）
+APK：`dist/QuantSelf-v1.0.1.apk`（GitHub Release v1.0.1 已附 APK，也可用下面的命令重新推送）
 
 ```powershell
-adb push dist/QuantSelf-v1.0.0.apk /sdcard/Download/
+adb push dist/QuantSelf-v1.0.1.apk /sdcard/Download/
 ```
 
-手机上：文件管理 → Download → 点 QuantSelf-v1.0.0.apk → 允许「安装未知来源应用」。小米手机 adb 安装会报 `INSTALL_FAILED_USER_RESTRICTED`，需在手机上点确认（或 开发者选项 → 打开「USB 安装」）。
+手机上：文件管理 → Download → 点 QuantSelf-v1.0.1.apk → 允许「安装未知来源应用」。小米手机 adb 安装会报 `INSTALL_FAILED_USER_RESTRICTED`，需在手机上点确认（或 开发者选项 → 打开「USB 安装」）。
 
 首次使用：行情页自动拉数据 →「选股」点开始选股（首次要拉约 56 页全市场快照，进度会显示在按钮下方，之后 3 分钟内走缓存）→「模拟盘」点创建模拟账户 →「AI」页填自己的模型 Key。
 
@@ -52,7 +52,7 @@ adb push dist/QuantSelf-v1.0.0.apk /sdcard/Download/
 
 ```powershell
 # 构建（改 app/assets 下文件后重跑即可，约 6 秒）
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Version 1.0.1
 # 核心算法单测
 node tests\core.test.js
 # 界面端到端（Edge headless；本机需系统代理 127.0.0.1:10808 才能访问东财 push2）

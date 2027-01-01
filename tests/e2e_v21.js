@@ -62,7 +62,7 @@ window.Q = {
   httpPost: function(u,h,b){ var x=new XMLHttpRequest(); x.open('POST','/proxy?u='+encodeURIComponent(u),false); x.setRequestHeader('Content-Type','application/json'); x.send(b||''); if(x.status>=400) return JSON.stringify({__err:'HTTP '+x.status}); return x.responseText; },
   toast: function(m){ console.log('[native toast] '+m); },
   stats: function(){ return JSON.stringify({ memKB: 12345, cpuPct: 3.2 }); },
-  version: function(){ return '2.8.0'; }
+  version: function(){ return '2.10.0'; }
 };
 </script>`;
 const server = http.createServer(async (req, res) => {
@@ -424,7 +424,7 @@ function ok(name, cond, extra) { results.push((cond ? 'ok   ' : 'FAIL ') + name 
   const diag = await page.evaluate(() => { const t = App.exportDiagnostics(); return { text: t, hasKey: /sk-test-1234567890/.test(t) }; });
   const dj = JSON.parse(diag.text);
   ok('诊断包-包含版本/配置/日志/最近错误/自检结果/稳定性/AI 记录且隐藏密钥',
-    !diag.hasKey && dj.version === '2.8.0' && Array.isArray(dj.logs) && dj.logs.length > 0 && dj.logStats && dj.logStats.shards >= 1 && dj.stability && Array.isArray(dj.stability.samples) && Array.isArray(dj.ailog) && dj.ai.apiKey === '[已隐藏]' && Array.isArray(dj.errors),
+    !diag.hasKey && dj.version === '2.10.0' && Array.isArray(dj.logs) && dj.logs.length > 0 && dj.logStats && dj.logStats.shards >= 1 && dj.stability && Array.isArray(dj.stability.samples) && Array.isArray(dj.ailog) && dj.ai.apiKey === '[已隐藏]' && Array.isArray(dj.errors),
     'logs=' + (dj.logs && dj.logs.length) + ' shards=' + (dj.logStats && dj.logStats.shards));
 
   // ---------- 日志轮转有界 ----------

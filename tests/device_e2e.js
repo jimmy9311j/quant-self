@@ -42,7 +42,7 @@ const J = v => JSON.stringify(v);
   await evalInPage(`(window.App && App.closeIntro) ? (App.closeIntro(false), 'introDismissed') : 'noIntro'`);
   // 1) 基础状态
   const base = JSON.parse(await evalInPage(`JSON.stringify({ver:Q.version(),tabs:document.querySelectorAll('#tabbar button').length,strategies:window.__state.strategies.length,errs:window.__state.errors.length,st:window.Q.stats()})`));
-  ok('真机-版本/页签/策略初始化/原生 stats 可读', base.ver === '2.8.0' && base.tabs === 7 && base.strategies >= 1 && JSON.parse(base.st).memKB > 0, base.ver + ' mem=' + JSON.parse(base.st).memKB + 'KB');
+  ok('真机-版本/页签/策略初始化/原生 stats 可读', base.ver === '2.10.0' && base.tabs === 7 && base.strategies >= 1 && JSON.parse(base.st).memKB > 0, base.ver + ' mem=' + JSON.parse(base.st).memKB + 'KB');
   // 2) 真机真实行情 + K 线（东财直连实测被断连 → 应用内自动回退腾讯/新浪）与数据质量校验
   const net = JSON.parse(await evalInPage(`(async function(){
     try{
@@ -123,7 +123,7 @@ const J = v => JSON.stringify(v);
     }catch(e){ return JSON.stringify({ err:String(e && e.message || e) }); }
   })()`));
   ok('真机-一键自检三项返回耗时与结果，诊断包含日志/稳定性且密钥隐藏',
-    diag.err == null && diag.rs.length === 3 && diag.rs.find(x => x.name === '模拟计算' && x.ok) && diag.rs.find(x => x.name === '行情接口' && x.ok) && diag.ver === '2.8.0' && diag.logs > 0 && diag.hasStab && !diag.hasKey && diag.aiHidden,
+    diag.err == null && diag.rs.length === 3 && diag.rs.find(x => x.name === '模拟计算' && x.ok) && diag.rs.find(x => x.name === '行情接口' && x.ok) && diag.ver === '2.10.0' && diag.logs > 0 && diag.hasStab && !diag.hasKey && diag.aiHidden,
     J(diag.rs.map(x => x.name + (x.ok ? '✓' : '✗') + x.ms + 'ms')));
 
   // 6) 备份导出 + 原样恢复（校验完整性）

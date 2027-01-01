@@ -582,6 +582,152 @@ function ok(name, cond, extra) { results.push((cond ? 'ok   ' : 'FAIL ') + name 
     pickTrade.hasBtn && pickTrade.toPaper && pickTrade.filled >= 2 && pickTrade.batches === 1 && !pickTrade.halted, JSON.stringify(pickTrade));
   await ctxCache.close();
 
+  // ---------- v2.9.0 前瞻验证：每日自动留档 / 前瞻收益总览 / 监控调仓草稿 ----------
+  const ctxV29 = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'zh-CN' });
+  const pageV = await ctxV29.newPage();
+  pageV.on('pageerror', e => errors.push('pageerror(v29): ' + e.message));
+  pageV.on('console', m => { if (m.type() === 'error') errors.push('console(v29): ' + m.text()); });
+  const dayAgo = n => { const d = new Date(Date.now() - n * 86400000); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+  const histSeed = [3, 9].map((n, i) => ({
+    id: dayAgo(n) + '_ilv', d: dayAgo(n), t: dayAgo(n) + ' 14:30:00（已收盘）', preset: 'ilv', presetName: '冲击·低波合成 · 20日',
+    source: 'impact_kline', poolSize: 591, bench: 3.8 + i * 0.1, auto: true,
+    rows: SNAP.slice(i * 5, i * 5 + 5).map(x => ({ code: x.f12, name: x.f14, price: +(x.f2 * 0.9).toFixed(2), pct: x.f3, score: 90 - i }))
+  }));
+  await pageV.goto('http://127.0.0.1:' + PORT + '/', { waitUntil: 'domcontentloaded' });
+  await pageV.waitForSelector('#statusBar', { timeout: 20000 });
+  await pageV.evaluate(seed => { localStorage.setItem('quant_pickHist', JSON.stringify(seed)); window.__state.sel.hist = seed; }, histSeed);
+  const autoArc = await pageV.evaluate(async () => {
+    App.tab('home');
+    const t0 = Date.now();
+    while ((window.__state.snap || []).length < 500 && Date.now() - t0 < 15000) await new Promise(r => setTimeout(r, 100));
+    App.tab('pick');
+    window.__state.sel.result = { preset: 'momentum', presetName: '哨兵结果', list: [{ code: '600519', name: '哨兵', price: 10, score: 1 }], source: 'eastmoney' };
+    const initHist = (window.__state.sel.hist || []).length;
+    const res = await App.autoArchiveTick(true);
+    const hist = JSON.parse(localStorage.getItem('quant_pickHist') || '[]');
+    const rec = hist.filter(x => x.auto && x.preset === 'ilv' && x.d === new Date().getFullYear() + '-' + String(new Date().getMonth() + 1).padStart(2, '0') + '-' + String(new Date().getDate()).padStart(2, '0')).filter(x => x.id.indexOf('ilv') >= 0)[0];
+    const lg = JSON.parse(localStorage.getItem('quant_autoArchiveLog') || '[]');
+    return { res, initHist, histN: hist.length, rec: rec ? { n: rec.rows.length, preset: rec.preset, auto: rec.auto, top: rec.rows[0] && rec.rows[0].code } : null,
+      at: localStorage.getItem('quant_autoArchiveAt'), log: lg.length, sentinel: window.__state.sel.result.presetName === '哨兵结果' };
+  });
+  ok('每日自动留档-强制跑通 ilv Top20 静默落盘、写诊断日志与当日幂等标记，且不覆盖用户当前选股结果',
+    autoArc.res && autoArc.res.ok && autoArc.res.n === 20 && autoArc.rec && autoArc.rec.n === 20 && autoArc.rec.auto === true && autoArc.log === 1 && !!autoArc.at && autoArc.sentinel,
+    JSON.stringify(autoArc));
+  const idem = await pageV.evaluate(async () => {
+    const n0 = JSON.parse(localStorage.getItem('quant_pickHist') || '[]').length;
+    const r = await App.autoArchiveTick(false);
+    const n1 = JSON.parse(localStorage.getItem('quant_pickHist') || '[]').length;
+    App.toggleAutoArchive();
+    const off = JSON.parse(localStorage.getItem('quant_autoArchive'));
+    const r2 = await App.autoArchiveTick(false);
+    App.toggleAutoArchive();
+    return { r, n0, n1, off, r2, on: JSON.parse(localStorage.getItem('quant_autoArchive')) };
+  });
+  ok('每日自动留档-同日重复触发被幂等跳过，关闭开关后明确跳过且可再开启',
+    idem.r.skipped === 'done' && idem.n0 === idem.n1 && idem.off === false && idem.r2.skipped === 'off' && idem.on === true, JSON.stringify(idem));
+  const rep = await pageV.evaluate(async () => {
+    App.openArchiveReport();
+    const t0 = Date.now();
+    while (Date.now() - t0 < 15000) { const t = document.querySelector('#sheet').innerText; if (/逐期表现/.test(t)) break; await new Promise(r => setTimeout(r, 100)); }
+    const t = document.querySelector('#sheet').innerText;
+    const hasBtn = App.openAutoArchiveLog && App.openReviewDrafts && App.archiveStats;
+    App.closeSheet();
+    return { title: /前瞻收益总览/.test(t), rows: /逐期表现/.test(t), avg: /平均超额/.test(t), win: /跑赢基准/.test(t),
+      pct: /%/.test(t), fail: /加载失败/.test(t), periods: /冲击·低波合成/.test(t), hasBtn: !!hasBtn };
+  });
+  ok('前瞻收益总览-批量现价计算逐期等权收益/基准超额/跑赢比例，并渲染汇总与条形',
+    rep.title && rep.rows && rep.avg && rep.win && rep.pct && rep.periods && !rep.fail && rep.hasBtn, JSON.stringify(rep));
+  const misc = await pageV.evaluate(() => {
+    App.openAutoArchiveLog(); const log = /自动留档记录/.test(document.querySelector('#sheet').innerText) && /ilv Top20/.test(document.querySelector('#sheet').innerText); App.closeSheet();
+    App.openReviewDrafts(); const draft = /监控调仓草稿/.test(document.querySelector('#sheet').innerText) && /自动下单/.test(document.querySelector('#sheet').innerText); App.closeSheet();
+    App.openSettings(); const st = document.querySelector('#sheet').innerText; App.closeSheet();
+    App.tab('pick'); const pt = document.querySelector('#view').innerText;
+    return { log, draft, settingArc: /每日自动留档：/.test(st), settingDraft: /监控调仓草稿：/.test(st), pickBtn: /前瞻收益总览/.test(pt), pickToggle: /每日自动留档：/.test(pt) };
+  });
+  ok('前瞻验证入口-自动留档记录/调仓草稿弹层、设置页双开关、选股页总览按钮与状态齐备',
+    misc.log && misc.draft && misc.settingArc && misc.settingDraft && misc.pickBtn && misc.pickToggle, JSON.stringify(misc));
+  await ctxV29.close();
+
+  // ---------- v2.10.0 DIY 易用性：一键模板 / 档位点选 / 条件折叠 / 条件记忆 / 一键选股闭环 ----------
+  const ctxV210 = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'zh-CN' });
+  const pageD = await ctxV210.newPage();
+  pageD.on('pageerror', e => errors.push('pageerror(v210): ' + e.message));
+  pageD.on('console', m => { if (m.type() === 'error') errors.push('console(v210): ' + m.text()); });
+  await pageD.goto('http://127.0.0.1:' + PORT + '/', { waitUntil: 'domcontentloaded' });
+  await pageD.waitForSelector('#statusBar', { timeout: 20000 });
+  const diyTpl = await pageD.evaluate(async () => {
+    App.tab('home');
+    const t0 = Date.now();
+    while ((window.__state.snap || []).length < 500 && Date.now() - t0 < 15000) await new Promise(r => setTimeout(r, 100));
+    App.tab('pick');
+    App.openDiy();
+    const tplChips = Array.from(document.querySelectorAll('#sheet .rblock')[0].querySelectorAll('.chip')).map(c => c.textContent);
+    const hasBigBtn = !!Array.from(document.querySelectorAll('#sheet button')).find(b => b.textContent === '按当前条件选股');
+    App.diyApplyTemplate('tpl_breakout');
+    const checked = Array.from(document.querySelectorAll('#sheet input[type="checkbox"]')).filter(c => c.id.startsWith('diy_f_') && c.checked).length;
+    const vrMin = document.querySelector('#diy_f_volRatio_min').value, amtMin = document.querySelector('#diy_f_amount_min').value;
+    const sort = document.querySelector('#diy_sort').value, name = document.querySelector('#diy_name').value;
+    App.diyQuick('turnover', 1);
+    const quickMin = document.querySelector('#diy_f_turnover_min').value;
+    // 条件折叠：默认不常用字段不在 DOM
+    const beforeMore = !!document.querySelector('#diy_f_pb');
+    App.diyToggleMore();
+    const afterMore = !!document.querySelector('#diy_f_pb');
+    App.diyToggleMore();
+    const afterCollapse = !!document.querySelector('#diy_f_pb');
+    return { tplChips, hasBigBtn, checked, vrMin, amtMin, sort, name, quickMin, beforeMore, afterMore, afterCollapse };
+  });
+  ok('DIY 易用性-弹层含 6 个一键模板与「按当前条件选股」大按钮；套用模板整组条件/排序/名称自动填好，档位 chip 点选即填',
+    diyTpl.tplChips.length === 6 && diyTpl.hasBigBtn && diyTpl.checked === 4 && diyTpl.vrMin === '1.5' && diyTpl.amtMin === '8000' && diyTpl.sort === 'volRatio' && diyTpl.name === '放量突破' && diyTpl.quickMin === '5' && !diyTpl.beforeMore && diyTpl.afterMore && !diyTpl.afterCollapse,
+    JSON.stringify(diyTpl));
+  const diyMemo = await pageD.evaluate(() => {
+    document.querySelector('#diy_f_mom60').checked = true;
+    document.querySelector('#diy_f_mom60_min').value = '0';
+    document.querySelector('#diy_f_mom60_max').value = '30';
+    document.querySelector('#diy_name').value = '';
+    App.closeSheet();
+    App.openDiy(); // 无 id 打开 → 应恢复上次条件
+    return { momChecked: document.querySelector('#diy_f_mom60').checked, momMin: document.querySelector('#diy_f_mom60_min').value, momMax: document.querySelector('#diy_f_mom60_max').value };
+  });
+  ok('DIY 易用性-关闭弹层再打开自动恢复上次条件（不用重填）',
+    diyMemo.momChecked && diyMemo.momMin === '0' && diyMemo.momMax === '30', JSON.stringify(diyMemo));
+  const diyRun = await pageD.evaluate(async () => {
+    App.diyApplyTemplate('tpl_warm');
+    document.querySelector('#diy_name').value = '';
+    App.runDiyForm();
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000) { if (window.__state.sel.result && window.__state.sel.result.source === 'diy' && window.__state.tab === 'pick') break; await new Promise(r => setTimeout(r, 100)); }
+    const r = window.__state.sel.result || {};
+    const hasKeep = Array.from(document.querySelectorAll('#view button')).some(b => /保存\/微调这组条件/.test(b.textContent));
+    const buyBtn = Array.from(document.querySelectorAll('#view button')).some(b => /模拟等权买入/.test(b.textContent));
+    App.openDiy(); // 结果页再开 DIY：条件应还在（diyLast）
+    const kept = document.querySelector('#diy_f_volRatio') && document.querySelector('#diy_f_volRatio').checked;
+    App.closeSheet();
+    return { preset: r.preset, n: (r.list || []).length, note: r.note || '', hasKeep, buyBtn, kept };
+  });
+  ok('DIY 易用性-套模板一键选股闭环出结果（买入/保存微调按钮齐），条件跨页面保留',
+    diyRun.preset === 'diy_放量突破' || /diy_/.test(diyRun.preset || '') && diyRun.n > 0 && diyRun.hasKeep && diyRun.buyBtn && diyRun.kept, JSON.stringify(diyRun));
+  const diyDeg = await pageD.evaluate(async () => {
+    App.tab('pick');
+    App.diyApplyTemplate('tpl_breakout');
+    document.querySelector('#diy_name').value = '';
+    const snapBak = window.__state.snap;
+    window.__state.snap = snapBak.map(function (r) { const x = Object.assign({}, r); x.volRatio = null; x.mom60 = null; x.mainIn = null; return x; });
+    App.runDiyForm();
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000) { if (window.__state.sel.result && window.__state.sel.result.source === 'diy' && /已忽略/.test(window.__state.sel.result.note || '')) break; await new Promise(r => setTimeout(r, 100)); }
+    const r = window.__state.sel.result || {};
+    const out = { n: (r.list || []).length, pool: r.poolSize, note: (r.note || '').slice(0, 180), cbOff: !document.querySelector('#diy_f_volRatio') || document.querySelector('#diy_f_volRatio').checked === false };
+    window.__state.snap = snapBak;
+    localStorage.removeItem('quant_diyLast');
+    App.closeSheet(); App.openDiy(); App.closeSheet();
+    return out;
+  });
+  ok('DIY 降级防护-快照源缺量比等字段时自动去掉不支持条件继续选股、结果明示已忽略、不再静默 0 结果',
+    diyDeg.n > 0 && diyDeg.pool > 0 && /已忽略/.test(diyDeg.note) && diyDeg.cbOff, JSON.stringify(diyDeg));
+  await pageD.evaluate(() => { localStorage.removeItem('quant_diyPresets'); localStorage.removeItem('quant_diyLast'); localStorage.removeItem('quant_pickHist'); });
+  await ctxV210.close();
+
   const jsErrors = errors.filter(e => !/Failed to load resource/.test(e));
   ok('全程无未捕获异常', jsErrors.length === 0, jsErrors.slice(0, 3).join(' | '));
 

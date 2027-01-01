@@ -34,13 +34,15 @@ const J = v => JSON.stringify(v);
   if (!devices.length) throw new Error('没有已连接的 adb 设备');
   const dev = devices[0];
   const pid = adb(['-s', dev, 'shell', 'pidof com.quant.app']);
-  if (!pid) throw new Error('App 未在运行，请先打开量化自用');
+  if (!pid) throw new Error('App 未在运行，请先打开晨虹选股');
   adb(['-s', dev, 'forward', 'tcp:' + PORT, 'localabstract:webview_devtools_remote_' + pid.split(/\s+/)[0]]);
   console.log('设备 ' + dev + ' · pid ' + pid);
 
+  // 0) 静默关闭用户引导（不写 introSeen 标记），避免遮挡后续 DOM 断言
+  await evalInPage(`(window.App && App.closeIntro) ? (App.closeIntro(false), 'introDismissed') : 'noIntro'`);
   // 1) 基础状态
   const base = JSON.parse(await evalInPage(`JSON.stringify({ver:Q.version(),tabs:document.querySelectorAll('#tabbar button').length,strategies:window.__state.strategies.length,errs:window.__state.errors.length,st:window.Q.stats()})`));
-  ok('真机-版本/页签/策略初始化/原生 stats 可读', base.ver === '2.1.6' && base.tabs === 5 && base.strategies >= 1 && JSON.parse(base.st).memKB > 0, base.ver + ' mem=' + JSON.parse(base.st).memKB + 'KB');
+  ok('真机-版本/页签/策略初始化/原生 stats 可读', base.ver === '2.8.0' && base.tabs === 7 && base.strategies >= 1 && JSON.parse(base.st).memKB > 0, base.ver + ' mem=' + JSON.parse(base.st).memKB + 'KB');
   // 2) 真机真实行情 + K 线（东财直连实测被断连 → 应用内自动回退腾讯/新浪）与数据质量校验
   const net = JSON.parse(await evalInPage(`(async function(){
     try{
@@ -121,7 +123,7 @@ const J = v => JSON.stringify(v);
     }catch(e){ return JSON.stringify({ err:String(e && e.message || e) }); }
   })()`));
   ok('真机-一键自检三项返回耗时与结果，诊断包含日志/稳定性且密钥隐藏',
-    diag.err == null && diag.rs.length === 3 && diag.rs.find(x => x.name === '模拟计算' && x.ok) && diag.rs.find(x => x.name === '行情接口' && x.ok) && diag.ver === '2.1.6' && diag.logs > 0 && diag.hasStab && !diag.hasKey && diag.aiHidden,
+    diag.err == null && diag.rs.length === 3 && diag.rs.find(x => x.name === '模拟计算' && x.ok) && diag.rs.find(x => x.name === '行情接口' && x.ok) && diag.ver === '2.8.0' && diag.logs > 0 && diag.hasStab && !diag.hasKey && diag.aiHidden,
     J(diag.rs.map(x => x.name + (x.ok ? '✓' : '✗') + x.ms + 'ms')));
 
   // 6) 备份导出 + 原样恢复（校验完整性）
@@ -138,7 +140,7 @@ const J = v => JSON.stringify(v);
   // 7) 带负载稳定性：采样间隔临时 2 秒，持续 40 秒，期间每 4 秒拉一次真实行情；结束后恢复 15 分钟
   const soak = JSON.parse(await evalInPage(`(async function(){
     try{
-      var s = window.__state, before = s.stability.samples.length;
+      var s = window.__state, startIso = new Date().toISOString();
       App.stabilityStop();
       App.stabilityStart(2000, true);
       var err0 = s.errors.length, mem0 = null, memMax = 0, quotesOk = 0, quotesFail = 0;
@@ -149,7 +151,7 @@ const J = v => JSON.stringify(v);
         var arr = s.stability.samples, last = arr[arr.length-1];
         if (last && last.memKB != null) { if (mem0 == null) mem0 = last.memKB; if (last.memKB > memMax) memMax = last.memKB; }
       }
-      var arr = s.stability.samples, slice = arr.slice(before);
+      var arr = s.stability.samples, slice = arr.filter(function(x){ return String(x.atUtc || '') >= startIso; });
       var sm = App.stabilitySummary();
       App.stabilityStop();
       App.stabilityStart(15 * 60 * 1000, true);
@@ -161,6 +163,49 @@ const J = v => JSON.stringify(v);
   ok('真机-带负载采样 40 秒（2 秒间隔+持续真实行情）：定时器连采、无错误/无重复订单/无资金差异、随后恢复 15 分钟间隔',
     soak.err == null && soak.samples >= 15 && soak.quotesOk >= 5 && soak.errorsAdded === 0 && soak.dup === 0 && soak.fundDiffs === 0 && soak.crash === 0 && soak.restoredInterval === 900000 && soak.running === true,
     J(soak));
+
+  // 8) 响应速度：异步桥接下，即使触发全市场首次快照加载，切页签与首帧也不得卡顿
+  const perf = JSON.parse(await evalInPage(`(async function(){
+    try{
+      var s = window.__state;
+      s.snap = null; s.snapAt = 0; localStorage.removeItem('quant_snapcache');
+      App.tab('templates');
+      await new Promise(r => setTimeout(r, 80));
+      var t0 = performance.now(); App.tab('home');
+      var homeMs = Math.round(performance.now() - t0);
+      var paintMs = Math.round(await new Promise(r => requestAnimationFrame(() => r(performance.now() - t0))));
+      var t1 = performance.now(); App.tab('paper');
+      var paperMs = Math.round(performance.now() - t1);
+      var t2 = performance.now(); App.tab('strategy');
+      var stratMs = Math.round(performance.now() - t2);
+      var t3 = Date.now(); while (!s.snap && Date.now() - t3 < 20000) await new Promise(r => setTimeout(r, 200));
+      App.tab('templates');
+      return JSON.stringify({ asyncBridge: typeof Q.httpGetAsync === 'function', homeMs, paintMs, paperMs, stratMs, snapWaitMs: Date.now() - t3, snapN: s.snap ? s.snap.length : 0, errN: (s.errors || []).length });
+    }catch(e){ return JSON.stringify({ err: String(e && e.message || e) }); }
+  })()`));
+  ok('真机-异步桥接响应速度：首次全市场加载期间切页签与首帧 < 150ms、快照最终完整加载',
+    perf.err == null && perf.asyncBridge && perf.homeMs < 150 && perf.paintMs < 150 && perf.paperMs < 150 && perf.stratMs < 150 && perf.snapN > 3000 && perf.errN === 0,
+    J(perf));
+
+  // 9) 本地快照缓存：第二次打开（内存中 snap 清空但缓存已落盘）立即秒显并标注缓存，后台刷新后转正
+  const cache = JSON.parse(await evalInPage(`(async function(){
+    try{
+      var s = window.__state, hasDisk = !!localStorage.getItem('quant_snapcache');
+      s.snap = null; s.snapAt = 0; s.snapCached = false;
+      App.tab('templates');
+      var t0 = performance.now(); App.tab('home');
+      var ms = Math.round(performance.now() - t0);
+      var txt = document.body.innerText;
+      var marked = /快照缓存/.test(txt) && /本地缓存/.test(txt);
+      var count = s.snap ? s.snap.length : 0;
+      var t1 = Date.now(); while (s.snapCached && Date.now() - t1 < 20000) await new Promise(r => setTimeout(r, 200));
+      App.tab('home');
+      return JSON.stringify({ hasDisk, ms, marked, count, refreshed: !s.snapCached, after: s.snap ? s.snap.length : 0, afterMarked: /快照缓存/.test(document.body.innerText), errN: (s.errors || []).length });
+    }catch(e){ return JSON.stringify({ err: String(e && e.message || e) }); }
+  })()`));
+  ok('真机-本地快照缓存二次打开秒显（<150ms）、标注缓存与时间、后台刷新后转为实时',
+    cache.err == null && cache.hasDisk && cache.ms < 150 && cache.marked && cache.count > 3000 && cache.refreshed && cache.after > 3000 && !cache.afterMarked && cache.errN === 0,
+    J(cache));
 
   const report = results.join('\n');
   console.log(report);

@@ -35,6 +35,27 @@ const fb = C.selectStocks(sinaRows, 'momentum', 10, '2026-12-31');
 assert(fb.source === 'sina' && fb.list.length === 10 && !!fb.note, 'sina fallback momentum pool=' + fb.poolSize + ' note=' + (fb.note ? 'yes' : 'no'));
 const fb2 = C.selectStocks(sinaRows, 'value', 5, '2026-12-31');
 assert(fb2.source === 'sina' && fb2.list.length === 5 && fb2.note === '', 'sina fallback value has no note');
+// 9) 下行价格冲击因子（20日 Amihud）与 impact 预设
+const diBars = []; for (let i = 0; i < 25; i++) { const c = i < 24 ? 10 : 9.5; diBars.push({ d: 'D' + i, o: c, c: c, h: c, l: c, v: 1000, amt: 1e8 }); }
+const di0 = C.downsideImpact(diBars, 20);
+assert(di0 != null && Math.abs(di0 - 0.05 / 1e8 * 1e8) < 1e-9, 'downsideImpact counts only down days: ' + di0);
+assert(C.downsideImpact(diBars.slice(0, 20), 20) === null, 'downsideImpact requires 20 full bars');
+const diSmallAmt = diBars.map(b => Object.assign({}, b, { amt: 5e7 }));
+assert(C.downsideImpact(diSmallAmt, 20) > di0, 'smaller amount -> larger price impact');
+const impRows = rows.map((r, i) => Object.assign({}, r, { downImpact: i === 88 ? 500 : (i === 5 ? 200 : null) }));
+const imp = C.selectStocks(impRows, 'impact', 10, '2026-12-31');
+assert(imp.poolSize === 2 && imp.list.length === 2 && imp.list[0].code === '000088', 'impact filters missing downImpact and sorts desc');
+assert(imp.presetName === C.PRESETS.impact.name && !/备用源/.test(imp.note), 'impact does not show sina fallback tag');
+assert(imp.list[0].score > imp.list[1].score && imp.list[0].score === 100, 'impact score is strict percentile without clip ties');
+// 10) 组合回撤熔断
+const mkDD = (cash, peak) => ({ cash: cash, initCash: 100000, peakEquity: peak, positions: [{ code: '000001', qty: 100, cost: 500, last: 500 }] });
+const dd1 = C.checkDrawdownHalt(mkDD(40000, 100000), { maxDrawdown: 0.15 });
+assert(!dd1.halt && Math.abs(dd1.dd - 0.10) < 1e-9 && dd1.peak === 100000, 'drawdown 10% below 15% threshold');
+const dd2 = C.checkDrawdownHalt(mkDD(30000, 100000), { maxDrawdown: 0.15 });
+assert(dd2.halt && Math.abs(dd2.dd - 0.20) < 1e-9 && /20\.0%/.test(dd2.reason), 'drawdown 20% triggers halt with reason: ' + dd2.reason);
+assert(!C.checkDrawdownHalt(mkDD(30000, 100000), { maxDrawdown: 0 }).halt, 'maxDrawdown=0 disables halt');
+const dd3 = C.checkDrawdownHalt({ cash: 120000, initCash: 100000, positions: [] }, { maxDrawdown: 0.15 });
+assert(dd3.peak === 120000 && dd3.dd === 0, 'peak tracks equity highs');
 // 8) 涨跌停/停牌过滤
 function mkBars(opens, closes) { return opens.map((o, i) => ({ d: 'D' + i, o: o, c: closes[i], h: Math.max(o, closes[i]), l: Math.min(o, closes[i]), v: 1000 })); }
 const lb = mkBars([10, 10, 11, 10.5, 10.5], [10, 10, 11, 10.5, 10.5]); // 第3天(D2)开盘 11 = 昨收10的+10%涨停
@@ -60,4 +81,18 @@ assert(kd.k[0] == null && kd.k[8] != null, 'kdj: first value at index 8');
 const lastK = kd.k[kd.k.length - 1], lastD = kd.d[kd.d.length - 1];
 assert(lastK >= 0 && lastK <= 100 && lastD >= 0 && lastD <= 100 && Math.abs(kd.j[kd.j.length - 1] - (3 * lastK - 2 * lastD)) < 1e-9, 'kdj: K/D in 0-100, J=3K-2D');
 assert(C.emaSeries([1, 2, 3, 4], 3).length === 4 && Math.abs(C.emaSeries([5, 5, 5], 3)[2] - 5) < 1e-9, 'ema: const series stays const');
+// 11) lowVol20 + ilv 合成预设
+const lvConst = C.lowVol20(mkBars(Array(30).fill(1).map((_, i) => 10 + i * 0.1), Array(30).fill(1).map((_, i) => 10 + i * 0.1)), 20);
+const lvWild = C.lowVol20(mkBars(Array(30).fill(1).map((_, i) => 10 + (i % 2 === 0 ? 2 : -2)), Array(30).fill(1).map((_, i) => 10 + (i % 2 === 0 ? 2 : -2))), 20);
+assert(lvConst != null && lvWild != null && lvWild > lvConst, 'lowVol20: wild ' + lvWild.toFixed(4) + ' > const ' + lvConst.toFixed(4));
+assert(C.lowVol20(mkBars([1, 2], [1, 2]), 20) === null, 'lowVol20 requires 20 full bars');
+const rowsIlv = [];
+for (let i = 0; i < 5; i++) {
+  rowsIlv.push({ code: 'A' + i, name: '股' + i, price: 10 + i, pct: 1, amount: 1e8 + i * 1e8, turnover: 5, pe: 30, pb: 2, volRatio: 1, mom60: 10, ytd: 5, mktCap: 5e9, industry: '测', downImpact: 5 - i, lowVol: 0.01 + i * 0.01 });
+}
+const rIlv = C.selectStocks(rowsIlv.map(r => Object.assign({}, r)), 'ilv', 3, '2027-01-01');
+assert(rIlv.preset === 'ilv' && rIlv.list.length === 3 && rIlv.list[0].code === 'A0' && rIlv.list[0].score === 100, 'ilv synth: top is best impact+lowest vol, got ' + rIlv.list[0].code + ' score ' + rIlv.list[0].score);
+assert(C.PRESETS.ilv && C.PRESETS.ilv.audit && C.PRESETS.ilv.audit.rankic > 0.05, 'ilv preset has v2 audit metadata');
+const rIlvFiltered = C.selectStocks(rowsIlv.map(r => Object.assign({}, r, { lowVol: r.code === 'A2' ? null : r.lowVol })), 'ilv', 10, '2027-01-01');
+assert(!rIlvFiltered.list.some(x => x.code === 'A2'), 'ilv filters rows missing lowVol');
 console.log('DONE');

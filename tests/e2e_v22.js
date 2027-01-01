@@ -115,10 +115,39 @@ function ok(name, cond, extra) { results.push((cond ? 'ok   ' : 'FAIL ') + name 
   // ---------- 模板页渲染 ----------
   const tpl = await page.evaluate(() => ({
     cards: document.querySelectorAll('.tcard').length, sparks: document.querySelectorAll('.tspark').length,
-    hero: document.body.innerText.indexOf('量化模板') >= 0, tabs: document.querySelectorAll('#tabbar button').length,
+    hero: document.body.innerText.indexOf('晨虹选股') >= 0, tabs: document.querySelectorAll('#tabbar button').length,
     hiddenNote: false
   }));
-  ok('模板页-卡片/收益曲线渲染，5 个独立页签', tpl.cards >= 3 && tpl.sparks === tpl.cards && tpl.hero && tpl.tabs === 5, JSON.stringify(tpl));
+  ok('模板页-卡片/收益曲线渲染，7 个独立页签', tpl.cards >= 3 && tpl.sparks === tpl.cards && tpl.hero && tpl.tabs === 7, JSON.stringify(tpl));
+
+  // ---------- 用户引导：e2e 环境不自动弹；手动开启可走完 4 步；跳过落盘；设置页有入口 ----------
+  const intro1 = await page.evaluate(() => ({ absent: !document.getElementById('intro'), flagBefore: !!localStorage.getItem('quant_introSeen') }));
+  await page.evaluate(() => App.showIntro(true));
+  await page.waitForSelector('#intro .icard', { timeout: 3000 });
+  const intro2 = await page.evaluate(() => {
+    const t0 = document.querySelector('#intro .ititle').innerText;
+    App.introGo(1); const t1 = document.querySelector('#intro .ititle').innerText;
+    App.introGo(1); App.introGo(1);
+    const last = { title: document.querySelector('#intro .ititle').innerText, btn: document.querySelector('#intro .ibtns .btn.gold').innerText, dots: document.querySelectorAll('#intro .idots i').length, back: !!document.querySelector('#intro .ibtns .btn:not(.gold)') };
+    App.introNext();
+    return { t0, t1, last, byeStarted: document.getElementById('intro').classList.contains('bye'), flag: !!localStorage.getItem('quant_introSeen') };
+  });
+  await page.waitForFunction(() => !document.getElementById('intro'), null, { timeout: 2000 });
+  ok('用户引导-e2e 环境不自动弹，手动开启走完 4 步（末步「开始使用」+上一步按钮+4 点），完成后淡出关闭并落盘 introSeen',
+    intro1.absent && !intro1.flagBefore && intro2.t0 === '晨虹选股' && intro2.t1 === '行情 & 自选' && intro2.last.title === '模拟盘 & 风控' && intro2.last.btn === '开始使用' && intro2.last.dots === 4 && intro2.last.back && intro2.byeStarted && intro2.flag,
+    JSON.stringify({ absent: intro1.absent, flagBefore: intro1.flagBefore, t0: intro2.t0, t1: intro2.t1, last: intro2.last, bye: intro2.byeStarted, flag: intro2.flag }));
+  await page.evaluate(() => localStorage.removeItem('quant_introSeen'));
+  // 设置页「使用引导」入口可重新打开并再次关闭
+  await page.evaluate(() => { App.openSettings(); App.closeIntro && App.closeIntro(false); });
+  const intro3 = await page.evaluate(() => {
+    const hasBtn = document.querySelector('#sheet').innerText.indexOf('使用引导') >= 0;
+    App.showIntro(true);
+    const shown = !!document.getElementById('intro');
+    App.closeIntro();
+    App.closeSheet();
+    return { hasBtn, shown };
+  });
+  ok('用户引导-设置页含「使用引导」入口，可重新打开并关闭', intro3.hasBtn && intro3.shown, JSON.stringify(intro3));
 
   // ---------- 行情页：指数 + 全市场快照 + 状态条 ----------
   await page.click('#tabbar button[data-tab="home"]');
@@ -129,8 +158,109 @@ function ok(name, cond, extra) { results.push((cond ? 'ok   ' : 'FAIL ') + name 
   });
   ok('行情页-6 大指数与全市场快照加载，状态条文字化展示连接/数据/来源/策略/持仓/盈亏', home.idx === 6 && home.snap > 500 && /连接状态/.test(home.statusText) && /行情来源/.test(home.statusText) && /模拟盈亏/.test(home.statusText), JSON.stringify({ idx: home.idx, snap: home.snap, watchRows: home.watchRows }));
 
+  // ---------- 行情页同花顺化：行业板块榜 + 异动榜切换 + 自选独立页 ----------
+  const mkt = await page.evaluate(() => {
+    const txt = document.querySelector('#view').innerText;
+    const hasInd = /行业板块/.test(txt), hasRank = /异动榜/.test(txt), hasWatchTab = !!document.querySelector('#tabbar button[data-tab="watch"]');
+    App.setMktTab('down');
+    const txt2 = document.querySelector('#view').innerText;
+    App.setMktTab('up');
+    App.tab('watch');
+    const wtxt = document.querySelector('#view').innerText;
+    const wInput = !!document.querySelector('#view #watchInput');
+    return { hasInd, hasRank, hasWatchTab, downOK: /跌幅榜/.test(txt2) && /换手榜/.test(txt2), watchHasSearch: wInput, watchOn: document.querySelector('#tabbar button[data-tab="watch"]').classList.contains('on') };
+  });
+  ok('行情页-行业板块榜与异动榜（跌幅/换手切换）渲染；自选独立页签含搜索框', mkt.hasInd && mkt.hasRank && mkt.hasWatchTab && mkt.downOK && mkt.watchHasSearch && mkt.watchOn, JSON.stringify(mkt));
+
+  // ---------- DIY 选股：条件表单 → 保存规则 → 运行出结果 → 留档；K线十字光标/缩放 ----------
+  const diy = await page.evaluate(async () => {
+    App.tab('pick');
+    let t0 = Date.now(); while (!window.__state.snap && Date.now() - t0 < 15000) await new Promise(r => setTimeout(r, 200));
+    App.openDiy();
+    document.querySelector('#diy_f_mom60').checked = true;
+    document.querySelector('#diy_f_mom60_min').value = '0';
+    document.querySelector('#diy_f_mom60_max').value = '50';
+    document.querySelector('#diy_f_turnover').checked = true;
+    document.querySelector('#diy_f_turnover_min').value = '1';
+    document.querySelector('#diy_f_turnover_max').value = '25';
+    document.querySelector('#diy_name').value = 'E2E测试规则';
+    document.querySelector('#diy_topn').value = '10';
+    document.querySelector('#diy_stop').value = '8';
+    document.querySelector('#diy_monitor').checked = true;
+    App.saveDiy();
+    const saved = JSON.parse(localStorage.getItem('quant_diyPresets') || '[]');
+    App.runDiy(saved[0].id);
+    t0 = Date.now(); while (window.__state.tab !== 'pick' || !window.__state.sel.result || Date.now() - t0 < 0) { await new Promise(r => setTimeout(r, 100)); if (Date.now() - t0 > 15000) break; }
+    const r = window.__state.sel.result;
+    const hist = JSON.parse(localStorage.getItem('quant_pickHist') || '[]');
+    const viewTxt = document.querySelector('#view').innerText;
+    return { savedN: saved.length, savedMonitor: saved[0] && saved[0].rules && saved[0].rules.monitor, presetName: r && r.presetName, listN: r ? r.list.length : 0, poolOK: r && r.poolSize > 0, histHasDiy: hist.some(h => h.presetName === 'DIY·E2E测试规则'), hasBuyBtn: /模拟等权买入/.test(viewTxt), hasCondNote: /条件：/.test(viewTxt) };
+  });
+  ok('DIY选股-条件表单保存规则（含止损+监控），运行出 Top 结果并留档，结果页含买入按钮与条件说明',
+    diy.savedN === 1 && diy.savedMonitor && diy.presetName === 'DIY·E2E测试规则' && diy.listN === 10 && diy.poolOK && diy.histHasDiy && diy.hasBuyBtn && diy.hasCondNote, JSON.stringify(diy));
+
+  // ---------- DIY 策略化闭环：存为策略 → 启用运行 → 偏离分析 ----------
+  const loop = await page.evaluate(async () => {
+    const presets = JSON.parse(localStorage.getItem('quant_diyPresets') || '[]');
+    App.diyToStrategy(presets[0].id);
+    const st = window.__state.strategies.filter(s => s.type === 'diy')[0];
+    if (!st) return { st: false };
+    App.toggleStrategy(st.id);
+    App.runStrategy(st.id);
+    let t0 = Date.now();
+    while ((window.__state.stratRunBusy || !document.querySelector('#sheet')) && Date.now() - t0 < 20000) await new Promise(r => setTimeout(r, 100));
+    await new Promise(r => setTimeout(r, 300));
+    const sheetTxt = document.querySelector('#sheet') ? document.querySelector('#sheet').innerText : '';
+    App.closeSheet();
+    App.tab('pick');
+    // 构造一个不在名单内的持仓，验证偏离分析 UI（测完还原，不污染后续用例）
+    const bakPaper = window.__state.paper ? JSON.parse(JSON.stringify(window.__state.paper)) : null;
+    window.__state.paper = { initCash: 100000, cash: 50000, positions: [{ code: 'X1', name: '测试持仓股', qty: 100, avail: 100, availDate: '', cost: 10, last: 10 }], trades: [], orders: [], realized: 0, peakEquity: 100000, events: [] };
+    const dev = (() => { try { App.deviationReport(); return document.querySelector('#sheet') ? document.querySelector('#sheet').innerText.slice(0, 160) : 'noSheet'; } catch (e) { return 'ERR ' + e.message; } })();
+    window.__state.paper = bakPaper;
+    App.closeSheet();
+    return { st: true, name: st.name, type: st.type, runOK: /筛出|按 DIY 规则/.test(sheetTxt), runBuyBtn: /模拟等权买入/.test(sheetTxt), dev: dev };
+  });
+  ok('DIY策略化闭环-规则一键存为策略（type=diy）并成功运行出名单，持仓偏离分析可打开',
+    loop.st && loop.name === 'DIY·E2E测试规则' && loop.runOK && loop.runBuyBtn && /名单里有|持有但不在/.test(loop.dev), JSON.stringify(loop));
+
+  // ---------- ilv 合成预设：可选、审计提示正确、完整跑通 ----------
+  const ilv = await page.evaluate(async () => {
+    App.setPreset('ilv');
+    const txt = document.querySelector('#view').innerText;
+    const chips = Array.from(document.querySelectorAll('.chip')).map(c => c.textContent);
+    App.setTopN(10); App.runPick();
+    let t0 = Date.now();
+    while ((window.__state.sel.loading) && Date.now() - t0 < 25000) await new Promise(r => setTimeout(r, 100));
+    const r = window.__state.sel.result;
+    const t2 = document.querySelector('#view').innerText;
+    return { hasChip: chips.some(c => /冲击·低波合成/.test(c)), hasAudit: /RankIC 0\.057|IC_IR 1\.18/.test(txt), oldWarn: /仅作对照/.test(txt), ok: /冲击·低波合成 · 20日 · Top/.test(t2), listN: r ? r.list.length : 0, hasLowVol: /低波/.test(t2), err: (t2.match(/选股失败|失败[^\n]*/) || [''])[0], ms: Date.now() - t0 };
+  });
+  ok('ilv合成预设-可选并显示v2审计结论（非仅作对照），完整跑通批量日K合成排序',
+    ilv.hasChip && ilv.hasAudit && !ilv.oldWarn && ilv.ok && ilv.listN === 10 && ilv.hasLowVol && !/选股失败/.test(ilv.err), JSON.stringify(ilv));
+
+  const klx = await page.evaluate(async () => {
+    App.openKline('510300');
+    let t0 = Date.now(); while (window.__state.kline.loading && Date.now() - t0 < 15000) await new Promise(r => setTimeout(r, 100));
+    const k = window.__state.kline; const n = k.bars.length;
+    const v0 = { s: k.view.start, v: k.view.visN };
+    App.klCursor(n - 5);
+    const st1 = document.querySelector('#kstats').innerText;
+    const lg1 = document.querySelector('#klegend').innerText;
+    App.klZoom(0.5);
+    const v1 = { s: k.view.start, v: k.view.visN };
+    App.klPan(-60);
+    const v2 = { s: k.view.start, v: k.view.visN };
+    App.klCursor(null);
+    const closed = App.closeKline();
+    return { n, v0, v1, v2, cursorStats: /开|收/.test(st1), cursorDate: /2026|2027/.test(st1), legendMA: /MA5/.test(lg1), zoomedIn: v1.v < v0.v, zoomN: v1.v, panMoved: v2.s < v1.s, cursorOff: k.cursor === null };
+  });
+  ok('K线交互-十字光标定位（统计行含OHLC/日期+图例MA跟随）、捏合缩放、平移历史、光标可取消',
+    klx.n >= 60 && klx.cursorStats && klx.cursorDate && klx.legendMA && klx.zoomedIn && klx.zoomN <= Math.ceil(klx.n / 2 + 5) && klx.panMoved && klx.cursorOff, JSON.stringify(klx));
+
   // ---------- 搜索 + 自选增删可逆 ----------
   const sr = await page.evaluate(async () => {
+    App.tab('watch'); await new Promise(r => setTimeout(r, 200));
     const i = document.querySelector('#watchInput'); i.value = '测试股'; App.searchStock();
     await new Promise(r => setTimeout(r, 200));
     const sheetTxt = document.querySelector('#sheet').innerText.replace(/\s+/g, ' ');
@@ -385,10 +515,72 @@ function ok(name, cond, extra) { results.push((cond ? 'ok   ' : 'FAIL ') + name 
     const chat = window.__state.chat || [];
     const last = chat[chat.length - 1] || {};
     const diagTxt = JSON.stringify(window.__state.errors || []);
-    return { testToast, savedKey: saved.apiKey === 'sk-testkey1234567890', chatN: chat.length, lastRole: last.role, lastText: String(last.content || '').slice(0, 20), aiLogN: (window.__state.aiLog || []).length, hasChatUi: !!document.querySelector('#aiInput'), errHasKey: /sk-testkey/.test(diagTxt) };
+    const chatNoTime = chat.filter(m => !m.atUtc).length;
+    return { testToast, savedKey: saved.apiKey === 'sk-testkey1234567890', chatN: chat.length, lastRole: last.role, lastText: String(last.content || '').slice(0, 20), aiLogN: (window.__state.aiLog || []).length, hasChatUi: !!document.querySelector('#aiInput'), errHasKey: /sk-testkey/.test(diagTxt), chatNoTime };
   });
-  ok('AI 配置-测试连接返回成功、保存 Key 落盘并切到对话界面、提问写入 AI 留痕且错误日志不含 Key', /连接成功/.test(aiOn.testToast) && aiOn.savedKey && aiOn.hasChatUi && aiOn.chatN >= 2 && aiOn.lastRole === 'assistant' && /正常/.test(aiOn.lastText) && aiOn.aiLogN >= 2 && aiOn.errHasKey === false, JSON.stringify(aiOn));
+  ok('AI 配置-测试连接返回成功、保存 Key 落盘并切到对话界面、提问写入 AI 留痕且错误日志不含 Key、对话消息均带标准时间', /连接成功/.test(aiOn.testToast) && aiOn.savedKey && aiOn.hasChatUi && aiOn.chatN >= 2 && aiOn.lastRole === 'assistant' && /正常/.test(aiOn.lastText) && aiOn.aiLogN >= 2 && aiOn.errHasKey === false && aiOn.chatNoTime === 0, JSON.stringify(aiOn));
   await ctx0.close();
+
+  // ---------- 本地快照缓存：二次打开秒显并标注缓存，后台刷新后自动转正 ----------
+  const ctxCache = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'zh-CN' });
+  const pageC = await ctxCache.newPage();
+  const seeded = JSON.stringify({ at: Date.now() - 60000, atLocal: '2027-01-01 17:30:00', src: '新浪', rows: SNAP });
+  await pageC.addInitScript(`localStorage.setItem('quant_snapcache', ${JSON.stringify(seeded)});`);
+  await pageC.goto('http://127.0.0.1:' + PORT + '/', { waitUntil: 'domcontentloaded' });
+  await pageC.waitForSelector('#statusBar', { timeout: 20000 });
+  const cacheRes = await pageC.evaluate(async () => {
+    const t0 = performance.now(); App.tab('home');
+    const ms = Math.round(performance.now() - t0);
+    const txt = document.body.innerText;
+    const marked = /快照缓存/.test(txt) && /本地缓存/.test(txt);
+    const count = window.__state.snap ? window.__state.snap.length : 0;
+    const t1 = Date.now();
+    while (window.__state.snapCached && Date.now() - t1 < 8000) await new Promise(r => setTimeout(r, 100));
+    return { ms, marked, count, refreshed: !window.__state.snapCached, after: window.__state.snap ? window.__state.snap.length : 0, afterMarked: /快照缓存/.test(document.body.innerText) };
+  });
+  ok('本地快照缓存-二次打开立即显示缓存并标注来源与时间、后台刷新后自动转为实时',
+    cacheRes.ms < 150 && cacheRes.marked && cacheRes.count === SNAP.length && cacheRes.refreshed && cacheRes.after === SNAP.length && !cacheRes.afterMarked,
+    JSON.stringify(cacheRes));
+  const impactUI = await pageC.evaluate(() => {
+    App.tab('templates'); App.setPreset('impact');
+    const txt = document.body.innerText;
+    const chips = Array.from(document.querySelectorAll('.chip')).map(c => c.textContent);
+    return { hasChip: chips.some(c => /下行冲击/.test(c)), hasAudit: /IC 0\.064/.test(txt) && /低流动性/.test(txt), oldWarn: /仅作对照/.test(txt) };
+  });
+  ok('选股预设-下行冲击因子可选并显示真实审计结论与风格风险提示',
+    impactUI.hasChip && impactUI.hasAudit && !impactUI.oldWarn, JSON.stringify(impactUI));
+  const impactRun = await pageC.evaluate(async () => {
+    App.setPreset('impact'); App.setTopN(10); App.runPick();
+    const t0 = Date.now();
+    while (Date.now() - t0 < 20000) {
+      const t = document.body.innerText;
+      if (/下行冲击 · 20日 · Top/.test(t) || /选股失败/.test(t)) break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    const t = document.body.innerText;
+    return { ok: /下行冲击 · 20日 · Top 10/.test(t), hasImpact: /20日下行冲击/.test(t), fail: /选股失败/.test(t), err: (t.match(/选股失败[^\n]*/) || [''])[0], ms: Date.now() - t0 };
+  });
+  ok('选股运行-下行冲击因子完整跑通批量日K、排序与留档（无 C.turnoverFilter 缺失）',
+    impactRun.ok && impactRun.hasImpact && !impactRun.fail, JSON.stringify(impactRun));
+  const pickTrade = await pageC.evaluate(async () => {
+    if (!window.__state.paper) {
+      App.tab('paper');
+      const el = document.querySelector('#pInit'); if (el) el.value = '100000';
+      App.paperInit();
+    }
+    App.tab('pick');
+    const btn = Array.from(document.querySelectorAll('button')).find(b => /模拟等权买入这/.test(b.textContent));
+    if (!btn) return { hasBtn: false, btns: Array.from(document.querySelectorAll('button')).map(b => b.textContent).slice(0, 20), hasResult: !!window.__state.sel.result, tab: window.__state.tab };
+    btn.click();
+    const t0 = Date.now();
+    while (Date.now() - t0 < 12000) { if (window.__state.tab === 'paper' && !window.__state.paperBusy) break; await new Promise(r => setTimeout(r, 100)); }
+    const p = window.__state.paper;
+    return { hasBtn: true, toPaper: window.__state.tab === 'paper', filled: (p.orders || []).filter(o => o.status === 'filled').length,
+      batches: Array.from(new Set((p.orders || []).map(o => o.batchId).filter(Boolean))).length, halted: !!p.halted, haltReason: p.haltReason || '' };
+  });
+  ok('辅助交易闭环-选股结果一键模拟等权买入并跳转模拟盘、同批幂等且对账通过',
+    pickTrade.hasBtn && pickTrade.toPaper && pickTrade.filled >= 2 && pickTrade.batches === 1 && !pickTrade.halted, JSON.stringify(pickTrade));
+  await ctxCache.close();
 
   const jsErrors = errors.filter(e => !/Failed to load resource/.test(e));
   ok('全程无未捕获异常', jsErrors.length === 0, jsErrors.slice(0, 3).join(' | '));

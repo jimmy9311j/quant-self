@@ -20,7 +20,7 @@ async function api(method, p, body) { const r = await fetch('https://api.github.
     tree.push({ path: f.path, mode: f.mode === '100755' ? '100755' : '100644', type: 'blob', sha: b.sha });
   }
   const t = await api('POST', '/repos/' + REPO + '/git/trees', { tree });
-  const msg = 'v2.0.0: 模板版重做——模板=选股标准+交易规则，收益对比表、模板卡、详情规则与回测、今日选股、一键等权模拟买入；底部4个页签\n\n(经 GitHub API 推送；本地 git 提交 708974c，树内容一致)';
+  const msg = (process.argv[2] ? process.argv[2] + '\n\n' : '') + '(经 GitHub API 推送本地工作树；对应本地 git 提交 ' + execSync('git rev-parse --short HEAD', { cwd: ROOT }).toString().trim() + ')';
   const c = await api('POST', '/repos/' + REPO + '/git/commits', { message: msg, tree: t.sha, parents: [parent] });
   await api('PATCH', '/repos/' + REPO + '/git/refs/heads/main', { sha: c.sha });
   console.log('pushed commit', c.sha.slice(0, 7), 'parent', parent.slice(0, 7), 'files', tree.length);

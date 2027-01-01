@@ -304,6 +304,36 @@
   }
   function zlog(vals) { return zmap(vals.map(v => (v != null && v > 0) ? Math.log(v) : null)); }
 
+  /* 20 日下行价格冲击（下行 Amihud）：Σ_{下跌日,近20日} (-收益率 / 成交额) × 1e8。
+     要求近 20 根日K收盘与成交额全部有效；仅用截至 T 日的数据，无未来函数。 */
+  function downsideImpact(bars, win) {
+    win = win || 20;
+    if (!Array.isArray(bars) || bars.length < win + 1) return null;
+    let s = 0;
+    for (let i = bars.length - win; i < bars.length; i++) {
+      const b = bars[i], p = bars[i - 1];
+      if (!b || !p || !(b.c > 0) || !(p.c > 0) || !(b.amt > 0)) return null;
+      const r = b.c / p.c - 1;
+      if (r < 0) s += (-r) / b.amt * 1e8;
+    }
+    return s;
+  }
+
+  /* 20日低波动因子：近20根日K日收益率标准差（值越小越稳，排序时用负权）。
+     与下行冲击共用同一批K线，v2 离线审计 2024-07~2026-12 合成 RankIC 0.0566 / IC_IR 1.18，优于单因子。 */
+  function lowVol20(bars, win) {
+    win = win || 20;
+    if (!Array.isArray(bars) || bars.length < win + 1) return null;
+    const rs = [];
+    for (let i = bars.length - win; i < bars.length; i++) {
+      const b = bars[i], p = bars[i - 1];
+      if (!b || !p || !(b.c > 0) || !(p.c > 0)) return null;
+      rs.push(b.c / p.c - 1);
+    }
+    const m = rs.reduce(function (a, x) { return a + x; }, 0) / rs.length;
+    return Math.sqrt(rs.reduce(function (a, x) { return a + (x - m) * (x - m); }, 0) / rs.length);
+  }
+
   const PRESETS = {
     momentum: {
       name: '趋势动量', desc: '60日涨幅 + 主力资金净流入占比 + 量比，追随强势股',
@@ -319,6 +349,20 @@
       name: '均衡多因子', desc: '动量+资金+量能+估值各占一部分，分散单一风格',
       filters: ['非ST', '0<PE<60', '0<PB<10', '成交额≥8000万', '上市≥120天'],
       weights: { mom60: 0.25, ytd: 0.15, mainRatio: 0.20, volRatio: 0.10, pe: -0.15, pb: -0.15 }
+    },
+    impact: {
+      name: '下行冲击·实测优先',
+      desc: '20日下行价格冲击因子：累计「下跌日跌幅÷成交额」。真实日线审计 2024-07~2026-12：IC 0.064 / RankIC 0.032 / 月度RankIC正向率 68%，显著优于动量类（IC≈0）。本质是低流动性/小市值风格：成交额>3亿后衰减，>5亿 RankIC 转负；回测暴利不可当实盘预期，须靠每日选股留档做前瞻验证。',
+      filters: ['非ST/退市', '股价≥2元', '成交额≥8000万（候选限低成交额 600 只）', '上市≥120天', '近20日完整日K'],
+      weights: { downImpact: 1 },
+      audit: { window: '2024-07-18~2026-12-31', ic: 0.0638, rankic: 0.0321, icIr: 1.54, hitRate: 0.68, note: '686只真实前复权日线、20交易日调仓、含费用滑点涨跌停；样本池有幸存者偏差，非实盘收益承诺' }
+    },
+    ilv: {
+      name: '冲击·低波合成',
+      desc: '合成因子 = 0.7×下行冲击 + 0.3×低波动（20日日收益标准差，波动越低分越高）。真实日线审计 2024-07~2026-12（低成交额600池）：RankIC 0.057 / IC_IR 1.18 / 正向率 57%，优于单因子冲击（0.038/0.98），且后半段 RankIC 0.076 无衰减。流动性中性化残差 RankIC 仅 0.015，说明冲击因子含明显流动性/规模暴露——仍属小市值风格，务必控仓。',
+      filters: ['非ST/退市', '股价≥2元', '成交额≥8000万（候选限低成交额 600 只）', '上市≥120天', '近20日完整日K'],
+      weights: { downImpact: 0.7, lowVol: -0.3 },
+      audit: { window: '2024-07-18~2026-12-31', rankic: 0.0566, icIr: 1.18, hitRate: 0.57, note: '与下行冲击同一候选池与费用口径；中性化残差 RankIC 0.015 证实存在流动性暴露；样本池有幸存者偏差，非实盘收益承诺' }
     }
   };
 
@@ -349,15 +393,17 @@
     // 东财快照才有 mom60/ytd/volRatio/mainIn；回退到新浪快照时这些字段为 null，需要换权重
     let momCnt = 0; for (const r of rows) { if (r && r.mom60 != null) momCnt++; }
     const hasMom = rows.length > 0 && momCnt / rows.length >= 0.5;
-    const pool = turnoverFilter(rows, preset, todayStr, !hasMom);
+    let pool = turnoverFilter(rows, preset, todayStr, !hasMom || preset === 'impact' || preset === 'ilv');
+    if (preset === 'impact' || preset === 'ilv') pool = pool.filter(r => r.downImpact != null && isFinite(r.downImpact) && (preset !== 'ilv' || (r.lowVol != null && isFinite(r.lowVol))));
     const feats = {
       mom60: pool.map(r => r.mom60), ytd: pool.map(r => r.ytd), pe: pool.map(r => r.pe), pb: pool.map(r => r.pb),
       volRatio: pool.map(r => r.volRatio), logCap: pool.map(r => r.mktCap), mainRatio: pool.map(r => (r.amount > 0 && r.mainIn != null) ? r.mainIn / r.amount * 100 : null),
-      pct: pool.map(r => r.pct), turnover: pool.map(r => r.turnover), logAmt: pool.map(r => r.amount)
+      pct: pool.map(r => r.pct), turnover: pool.map(r => r.turnover), logAmt: pool.map(r => r.amount),
+      downImpact: pool.map(r => r.downImpact), lowVol: pool.map(r => r.lowVol)
     };
     const zs = {}; for (const k in feats) zs[k] = (k === 'logCap' || k === 'logAmt') ? zlog(feats[k]) : zmap(feats[k]);
     let weights = P.weights, note = '';
-    if (!hasMom && preset !== 'value') {
+    if (!hasMom && preset !== 'value' && preset !== 'impact') {
       weights = preset === 'momentum' ? { pct: 0.45, turnover: 0.25, logAmt: 0.30 } : { pct: 0.30, turnover: 0.20, logAmt: 0.20, pe: -0.15, pb: -0.15 };
       note = '东财全市场快照被限流，已自动改用新浪快照：没有 60 日涨幅、量比与主力净流入，动量类因子改用 今日涨幅 + 换手率 + 成交额 近似，只能粗筛。';
     }
@@ -369,17 +415,44 @@
       }
       return Object.assign({}, r, { score: s, parts: parts, mainRatio: (r.amount > 0 && r.mainIn != null) ? r.mainIn / r.amount * 100 : null });
     });
-    out.sort((a, b) => b.score - a.score);
-    return { preset: preset, presetName: P.name + (hasMom ? '' : (preset === 'value' ? '' : '（备用源·近似）')), poolSize: pool.length, list: out.slice(0, topN || 30), source: hasMom ? 'eastmoney' : 'sina', note: note };
+    if (preset === 'impact' || preset === 'ilv') {
+      if (preset === 'impact') {
+        // z 分数会被 clip ±3 截断造成并列，按原始下行冲击严格排序并映射为 0~100 百分位
+        out.sort((a, b) => b.downImpact - a.downImpact);
+        var denom = Math.max(1, out.length - 1);
+        out.forEach(function (r, i) { r.score = out.length > 1 ? (1 - i / denom) * 100 : 100; });
+        note = (note ? note + ' ' : '') + '评分 = 下行冲击在候选池中的百分位（100 = 最强，无截断并列）。';
+      } else {
+        // ilv：z(downImpact)*0.7 + z(lowVol)*(-0.3)，池内 zscore（与离线审计口径一致），按合成值严格排序映射百分位
+        out.forEach(function (r, i) { r._ilv = zs.downImpact[i] * 0.7 - zs.lowVol[i] * 0.3; });
+        out.sort((a, b) => b._ilv - a._ilv);
+        var denom2 = Math.max(1, out.length - 1);
+        out.forEach(function (r, i) { r.score = out.length > 1 ? (1 - i / denom2) * 100 : 100; delete r._ilv; });
+        note = (note ? note + ' ' : '') + '评分 = 0.7×冲击z + 0.3×低波z 合成在候选池中的百分位（100 = 最强）。';
+      }
+    } else out.sort((a, b) => b.score - a.score);
+    var noFallbackTag = (preset === 'value' || preset === 'impact' || preset === 'ilv');
+    return { preset: preset, presetName: P.name + (hasMom || noFallbackTag ? '' : '（备用源·近似）'), poolSize: pool.length, list: out.slice(0, topN || 30), source: hasMom ? 'eastmoney' : 'sina', note: note };
   }
 
   /* ============ 模拟盘 / 数据质量核心（回测与模拟共用费用、滑点、涨跌停口径） ============ */
   var DEFAULT_PAPER_CFG = {
     initCash: 100000, commission: 0.00025, minComm: 5, stamp: 0.0005,
     slippage: 0.001, lot: 100, priceLimitMain: 0.095, priceLimitStar: 0.195,
-    maxSingleRatio: 0.5, maxPositionRatio: 1, maxTradesPerMin: 20,
+    maxSingleRatio: 0.5, maxPositionRatio: 1, maxTradesPerMin: 20, maxDrawdown: 0.15,
     tPlus1: true, quoteMaxAgeMs: 15 * 60 * 1000
   };
+  /* 组合回撤熔断检查：按 cash + 持仓市值计算权益与历史峰值，回撤达到阈值时停止新模拟单。
+     纯函数，不修改 paper；调用方负责写入 peakEquity 与 halted/haltReason。 */
+  function checkDrawdownHalt(paper, cfg) {
+    var c = Object.assign({ maxDrawdown: 0.15 }, cfg || {});
+    var equity = (paper.cash || 0) + (paper.positions || []).reduce(function (a, x) { return a + x.qty * (x.last || x.cost); }, 0);
+    var peak = Math.max(paper.peakEquity || c.initCash || paper.initCash || equity, equity);
+    var dd = peak > 0 ? (peak - equity) / peak : 0;
+    var halt = c.maxDrawdown > 0 && dd >= c.maxDrawdown;
+    return { equity: equity, peak: peak, dd: dd, halt: halt,
+      reason: halt ? ('组合回撤 ' + (dd * 100).toFixed(1) + '% 达到阈值 ' + (c.maxDrawdown * 100).toFixed(0) + '%，已自动停止新模拟单') : '' };
+  }
   function isFundCode(code) { return /^(5|1[5-8])/.test(String(code || '')); }
   function priceLimitOf(code, cfg) {
     var c = cfg || DEFAULT_PAPER_CFG;
@@ -552,7 +625,7 @@
     if (!s || typeof s !== 'object') return { ok: false, errors: ['策略不是对象'] };
     if (!s.id || !/^[a-zA-Z0-9_\-]+$/.test(String(s.id))) errs.push('策略ID非法');
     if (!s.name || !String(s.name).trim()) errs.push('缺少名称');
-    if (['template', 'single', 'rot'].indexOf(s.type) < 0) errs.push('策略类型非法');
+    if (['template', 'single', 'rot', 'diy'].indexOf(s.type) < 0) errs.push('策略类型非法');
     if (!(s.version >= 1)) errs.push('版本号非法');
     if (!Array.isArray(s.versions) || !s.versions.length) errs.push('缺少版本历史');
     if (s.params != null && typeof s.params !== 'object') errs.push('参数格式非法');
@@ -625,7 +698,7 @@
       }
       if (obj.data.cfg != null) {
         var c = obj.data.cfg;
-        ['slippage', 'commission', 'minComm', 'stamp', 'maxSingleRatio', 'maxPositionRatio', 'maxTradesPerMin'].forEach(function (k) {
+        ['slippage', 'commission', 'minComm', 'stamp', 'maxSingleRatio', 'maxPositionRatio', 'maxTradesPerMin', 'maxDrawdown'].forEach(function (k) {
           if (c[k] != null && !(isFinite(c[k]) && c[k] >= 0)) errs.push('配置 ' + k + ' 非法');
         });
       }
@@ -656,9 +729,9 @@
   return {
     smaSeries: smaSeries, rsiSeries: rsiSeries, emaSeries: emaSeries, macd: macd, kdj: kdj, maxDrawdown: maxDrawdown, backtest: backtest, computeMetrics: computeMetrics,
     STRATS: STRATS, runSingleBacktest: runSingleBacktest, rotationBacktest: rotationBacktest,
-    PRESETS: PRESETS, selectStocks: selectStocks, buyFee: buyFee, sellFee: sellFee, zmap: zmap, zlog: zlog,
+    PRESETS: PRESETS, selectStocks: selectStocks, downsideImpact: downsideImpact, lowVol20: lowVol20, buyFee: buyFee, sellFee: sellFee, zmap: zmap, zlog: zlog,
     DEFAULT_PAPER_CFG: DEFAULT_PAPER_CFG, feeOf: feeOf, fillPrice: fillPrice, matchFill: matchFill, isFundCode: isFundCode, priceLimitOf: priceLimitOf,
-    validateBars: validateBars, validateQuote: validateQuote, simExecuteOrder: simExecuteOrder, verifyPaperConsistency: verifyPaperConsistency,
+    validateBars: validateBars, validateQuote: validateQuote, simExecuteOrder: simExecuteOrder, verifyPaperConsistency: verifyPaperConsistency, turnoverFilter: turnoverFilter, checkDrawdownHalt: checkDrawdownHalt,
     cancelPendingOrder: cancelPendingOrder, assertPendingFillable: assertPendingFillable,
     validateStrategy: validateStrategy, createStrategy: createStrategy, updateStrategy: updateStrategy, rollbackStrategy: rollbackStrategy, cloneStrategy: cloneStrategy,
     validateBackup: validateBackup, aiLimiterCheck: aiLimiterCheck, shouldRetryAi: shouldRetryAi, aiCacheKey: aiCacheKey

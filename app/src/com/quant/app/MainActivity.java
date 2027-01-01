@@ -32,10 +32,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 public class MainActivity extends Activity {
-    private static final String VERSION = "2.1.6";
+    private static final String VERSION = "2.8.0";
     private WebView web;
     private long lastCpuTicks = -1;
     private long lastCpuAtMs = -1;
+    private final ExecutorService bg = Executors.newFixedThreadPool(8);
+    private final ExecutorService batchPool = Executors.newFixedThreadPool(6);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -101,12 +103,11 @@ public class MainActivity extends Activity {
                 JSONArray arr = new JSONArray(urlsJson);
                 int n = arr.length();
                 final String[] out = new String[n];
-                ExecutorService pool = Executors.newFixedThreadPool(6);
                 List<Future<?>> fs = new ArrayList<>();
                 for (int i = 0; i < n; i++) {
                     final int idx = i;
                     final String url = arr.getString(i);
-                    fs.add(pool.submit(() -> {
+                    fs.add(batchPool.submit(() -> {
                         String r = request("GET", url, null, null, 0);
                         out[idx] = (r != null && r.startsWith("{\"__err\"")) ? null : r;
                     }));
@@ -114,13 +115,38 @@ public class MainActivity extends Activity {
                 for (Future<?> f : fs) {
                     try { f.get(); } catch (Exception ignore) { }
                 }
-                pool.shutdown();
                 JSONArray res = new JSONArray();
                 for (String s : out) res.put(s == null ? JSONObject.NULL : s);
                 return res.toString();
             } catch (Exception e) {
                 return "[]";
             }
+        }
+
+        /** 异步网络桥接：后台线程执行请求，完成后回调 window.__qBridgeCb(cbId, body)，不阻塞界面主线程 */
+        private void asyncReply(final String cbId, final String body) {
+            final String js = "window.__qBridgeCb && window.__qBridgeCb(" + JSONObject.quote(cbId) + "," + JSONObject.quote(body == null ? "" : body) + ")";
+            runOnUiThread(() -> web.evaluateJavascript(js, null));
+        }
+
+        @JavascriptInterface
+        public void httpGetAsync(final String url, final String cbId) {
+            bg.execute(() -> {
+                String r;
+                try { r = request("GET", url, null, null, 0); }
+                catch (Throwable e) { r = "{\"__err\":" + JSONObject.quote(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()) + "}"; }
+                asyncReply(cbId, r);
+            });
+        }
+
+        @JavascriptInterface
+        public void httpGetBatchAsync(final String urlsJson, final String cbId) {
+            bg.execute(() -> asyncReply(cbId, httpGetBatch(urlsJson)));
+        }
+
+        @JavascriptInterface
+        public void httpPostAsync(final String url, final String headersJson, final String body, final int timeoutMs, final String cbId) {
+            bg.execute(() -> asyncReply(cbId, request("POST", url, headersJson, body, timeoutMs)));
         }
 
         @JavascriptInterface

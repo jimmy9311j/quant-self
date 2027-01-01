@@ -62,7 +62,7 @@ window.Q = {
   httpPost: function(u,h,b){ var x=new XMLHttpRequest(); x.open('POST','/proxy?u='+encodeURIComponent(u),false); x.setRequestHeader('Content-Type','application/json'); x.send(b||''); if(x.status>=400) return JSON.stringify({__err:'HTTP '+x.status}); return x.responseText; },
   toast: function(m){ console.log('[native toast] '+m); },
   stats: function(){ return JSON.stringify({ memKB: 12345, cpuPct: 3.2 }); },
-  version: function(){ return '2.1.6'; }
+  version: function(){ return '2.8.0'; }
 };
 </script>`;
 const server = http.createServer(async (req, res) => {
@@ -424,7 +424,7 @@ function ok(name, cond, extra) { results.push((cond ? 'ok   ' : 'FAIL ') + name 
   const diag = await page.evaluate(() => { const t = App.exportDiagnostics(); return { text: t, hasKey: /sk-test-1234567890/.test(t) }; });
   const dj = JSON.parse(diag.text);
   ok('诊断包-包含版本/配置/日志/最近错误/自检结果/稳定性/AI 记录且隐藏密钥',
-    !diag.hasKey && dj.version === '2.1.6' && Array.isArray(dj.logs) && dj.logs.length > 0 && dj.logStats && dj.logStats.shards >= 1 && dj.stability && Array.isArray(dj.stability.samples) && Array.isArray(dj.ailog) && dj.ai.apiKey === '[已隐藏]' && Array.isArray(dj.errors),
+    !diag.hasKey && dj.version === '2.8.0' && Array.isArray(dj.logs) && dj.logs.length > 0 && dj.logStats && dj.logStats.shards >= 1 && dj.stability && Array.isArray(dj.stability.samples) && Array.isArray(dj.ailog) && dj.ai.apiKey === '[已隐藏]' && Array.isArray(dj.errors),
     'logs=' + (dj.logs && dj.logs.length) + ' shards=' + (dj.logStats && dj.logStats.shards));
 
   // ---------- 日志轮转有界 ----------
@@ -473,6 +473,10 @@ function ok(name, cond, extra) { results.push((cond ? 'ok   ' : 'FAIL ') + name 
       { kind: '数据解析', msg: '空响应', at: '2026-12-31T23:40:38.000Z' },
       { kind: '资金一致性', msg: '现金差异 1.00 元', at: '2026-12-31T23:39:00.000Z' }
     ]));
+    localStorage.setItem('quant_chat', JSON.stringify([
+      { role: 'user', content: '旧版提问', t: 1790000000000, atUtc: '2026-09-21T13:33:20.000Z' },
+      { role: 'assistant', content: '旧版流式回复（缺 atUtc）', t: 1790000005000 }
+    ]));
   });
   await page2.goto('http://127.0.0.1:' + PORT + '/', { waitUntil: 'domcontentloaded' });
   await page2.waitForSelector('#statusBar', { timeout: 20000 });
@@ -480,6 +484,12 @@ function ok(name, cond, extra) { results.push((cond ? 'ok   ' : 'FAIL ') + name 
   ok('启动清理旧版数据解析噪音-保留真实错误', pr.n === 1 && pr.kinds[0] === '资金一致性' && pr.stored === 1, JSON.stringify(pr));
   const tp1 = await page2.evaluate(() => { App.aiPick(); return document.querySelector('#toast').textContent; });
   ok('AI 解读-无选股结果时给出提示而非静默', /还没有选股结果/.test(tp1), tp1);
+  const chFix = await page2.evaluate(() => {
+    const c = window.__state.chat || [];
+    const stored = JSON.parse(localStorage.getItem('quant_chat') || '[]');
+    return { n: c.length, noAt: c.filter(m => !m.atUtc).length, at1: c[1] && c[1].atUtc, storedNoAt: stored.filter(m => !m.atUtc).length };
+  });
+  ok('旧版对话缺 atUtc 时启动按消息时间补齐标准时间并落盘', chFix.n === 2 && chFix.noAt === 0 && chFix.storedNoAt === 0 && chFix.at1 === new Date(1790000005000).toISOString(), JSON.stringify(chFix));
 
   const jsErrors = errors.filter(e => !/Failed to load resource/.test(e));
   ok('全程无未捕获异常', jsErrors.length === 0, jsErrors.slice(0, 3).join(' | '));

@@ -7,6 +7,38 @@
   function pad(n) { return n < 10 ? '0' + n : '' + n; }
   function todayStr() { var d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
   function nowTime() { var d = new Date(); return todayStr() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); }
+  function utcIso() { return new Date().toISOString(); }
+  function utcDayKey() { return utcIso().slice(0, 10).replace(/-/g, ''); }
+  /* ---------------- 日志轮转（按 UTC 日分片，每片≤200条，保留最近 7 片） ---------------- */
+  var LOG_MAX_SHARDS = 7, LOG_MAX_PER_SHARD = 200;
+  function appendLog(level, kind, msg) {
+    try {
+      var dk = utcDayKey(), shard = store.get('log_' + dk, []);
+      shard.push({ atUtc: utcIso(), atLocal: nowTime(), level: level, kind: kind, msg: String(msg == null ? '' : msg).slice(0, 300) });
+      if (shard.length > LOG_MAX_PER_SHARD) shard.splice(0, shard.length - LOG_MAX_PER_SHARD);
+      store.set('log_' + dk, shard);
+      var keys = []; for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && k.indexOf('quant_log_') === 0) keys.push(k); }
+      keys.sort();
+      while (keys.length > LOG_MAX_SHARDS) localStorage.removeItem(keys.shift());
+    } catch (e) {}
+  }
+  function readLogs(limit) {
+    try {
+      var keys = []; for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && k.indexOf('quant_log_') === 0) keys.push(k); }
+      keys.sort();
+      var out = [];
+      for (var j = keys.length - 1; j >= 0 && out.length < (limit || 50); j--) {
+        var shard = store.get('log_' + keys[j].replace('quant_log_', ''), []);
+        for (var m = shard.length - 1; m >= 0 && out.length < (limit || 50); m--) out.push(shard[m]);
+      }
+      return out;
+    } catch (e) { return []; }
+  }
+  function logStats() {
+    var keys = []; try { for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && k.indexOf('quant_log_') === 0) keys.push(k); } } catch (e) {}
+    var n = 0; keys.forEach(function (k) { try { n += (JSON.parse(localStorage.getItem(k)) || []).length; } catch (e) {} });
+    return { shards: keys.length, entries: n };
+  }
   function num(v) { if (v === '-' || v == null || v === '') return null; var n = Number(v); return isFinite(n) ? n : null; }
   var store = {
     get: function (k, def) { try { var v = localStorage.getItem('quant_' + k); return v == null ? def : JSON.parse(v); } catch (e) { return def; } },
@@ -41,22 +73,76 @@
     paper: store.get('paper', null),
     ai: store.get('ai', { baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', apiKey: '', temp: 0.4, session: '' }),
     chat: store.get('chat', []),
-    aiBusy: false, trade: null
+    cfg: Object.assign({}, C.DEFAULT_PAPER_CFG, store.get('cfg', {})),
+    net: { state: '未知', lastOkAt: 0, lastErr: '', errCount: 0, failAt: 0, recoverMs: null },
+    dataStatus: { source: '未加载', updatedAt: '', complete: false, issues: 0, totalIssues: 0, staleDays: null, note: '', latencyMs: null },
+    errors: store.get('errors', []),
+    strategies: store.get('strategies', []),
+    runLogs: store.get('runlog', []),
+    aiLog: store.get('ailog', []),
+    aiCalls: [], aiCache: {},
+    aiCfg: Object.assign({ timeoutMs: 20000, retries: 1, minIntervalMs: 1500, maxPerMin: 10, cacheTtlMs: 600000 }, store.get('aicfg', {})),
+    stability: { running: false, intervalMs: 15 * 60 * 1000, timer: null, samples: store.get('stability', []), startedAtUtc: '' },
+    klineSrc: Object.assign({ em: 0, txWeb: 0, txProxy: 0, sina: 0 }, store.get('klsrc', {})),
+    aiBusy: false, aiOffline: false, trade: null, paperBusy: false, tsigBusy: false
   };
+
+  /* ---------------- 错误与网络状态（有界日志 + 恢复时间） ---------------- */
+  function netOk() {
+    if (State.net.failAt) { State.net.recoverMs = Date.now() - State.net.failAt; State.net.failAt = 0; }
+    State.net.state = '已连接'; State.net.lastOkAt = Date.now(); State.net.lastErr = '';
+  }
+  function netFail(msg) {
+    if (!State.net.failAt) State.net.failAt = Date.now();
+    State.net.state = '连接异常'; State.net.lastErr = String(msg || '').slice(0, 160); State.net.errCount++;
+  }
+  function recordError(kind, msg) {
+    var e = { kind: kind, msg: String(msg == null ? '' : msg).slice(0, 260), at: utcIso() };
+    State.errors.unshift(e);
+    if (State.errors.length > 50) State.errors.length = 50;
+    store.set('errors', State.errors);
+    appendLog('error', kind, e.msg);
+    State.net.errCount = (State.net.errCount || 0) + 1;
+    State.net.lastErr = e.msg;
+    if (State.stability.running) { var last = State.stability.samples[State.stability.samples.length - 1]; if (last) last.errors = State.net.errCount; }
+    refreshStatusBar();
+  }
+  function refreshStatusBar() {
+    var el = document.querySelector('#statusBar');
+    if (el && typeof statusBarHtml === 'function') el.outerHTML = statusBarHtml();
+  }
+  window.addEventListener('error', function (ev) { recordError('未捕获异常', ev.message || (ev.error && ev.error.message) || '未知'); });
+  window.addEventListener('unhandledrejection', function (ev) {
+    var r = ev.reason; recordError('未处理异步错误', r && r.message ? r.message : r);
+    if (ev.preventDefault) ev.preventDefault();
+  });
 
   /* ---------------- 网络 ---------------- */
   function httpGet(url) {
-    if (window.Q && window.Q.httpGet) { try { return Promise.resolve(window.Q.httpGet(url)); } catch (e) { return Promise.reject(e); } }
-    return fetch(url).then(function (r) { return r.text(); });
+    if (window.Q && window.Q.httpGet) {
+      try { return Promise.resolve(window.Q.httpGet(url)).then(function (t) { netOk(); return t; }, function (e) { netFail(e && e.message); throw e; }); }
+      catch (e) { netFail(e && e.message); return Promise.reject(e); }
+    }
+    return fetch(url).then(function (r) { if (!r.ok) netFail('HTTP ' + r.status); else netOk(); return r.text(); }, function (e) { netFail(e && e.message); throw e; });
   }
-  function httpPost(url, headers, body) {
-    if (window.Q && window.Q.httpPost) { try { return Promise.resolve(window.Q.httpPost(url, JSON.stringify(headers || {}), body)); } catch (e) { return Promise.reject(e); } }
-    return fetch(url, { method: 'POST', headers: headers, body: body }).then(function (r) { return r.text(); });
+  function httpPost(url, headers, body, timeoutMs) {
+    if (window.Q && window.Q.httpPost) {
+      try {
+        var raw = (timeoutMs && window.Q.httpPostTimeout)
+          ? window.Q.httpPostTimeout(url, JSON.stringify(headers || {}), body, Math.round(timeoutMs))
+          : window.Q.httpPost(url, JSON.stringify(headers || {}), body);
+        return Promise.resolve(raw).then(function (t) { netOk(); return t; }, function (e) { netFail(e && e.message); throw e; });
+      }
+      catch (e) { netFail(e && e.message); return Promise.reject(e); }
+    }
+    return fetch(url, { method: 'POST', headers: headers, body: body }).then(function (r) { if (!r.ok) netFail('HTTP ' + r.status); else netOk(); return r.text(); }, function (e) { netFail(e && e.message); throw e; });
   }
   function emJson(url) {
+    var t0 = Date.now();
     return httpGet(url).then(function (t) {
-      var j; try { j = JSON.parse(t); } catch (e) { throw new Error('返回不是JSON: ' + String(t).slice(0, 80)); }
-      if (j && j.__err) throw new Error(j.__err + (j.__body ? ' ' + j.__body : ''));
+      State.dataStatus.latencyMs = Date.now() - t0;
+      var j; try { j = JSON.parse(t); } catch (e) { netFail('返回不是JSON'); throw new Error('返回不是JSON: ' + String(t).slice(0, 80)); }
+      if (j && j.__err) { netFail(j.__err); throw new Error(j.__err + (j.__body ? ' ' + j.__body : '')); }
       return j;
     });
   }
@@ -150,12 +236,44 @@
       });
     },
     kline: function (code, years, klt) {
-      var beg = '0';
+      var kk = klt || '101', beg = '0';
       if (years > 0) { var y = new Date(); y.setFullYear(y.getFullYear() - years); beg = y.getFullYear() + pad(y.getMonth() + 1) + pad(y.getDate()); }
-      var url = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + secid(code) + '&klt=' + (klt || 101) + '&fqt=1&beg=' + beg + '&end=20500101&lmt=100000&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56,f57';
-      return emJson(url).then(function (j) {
-        var ks = (j.data && j.data.klines) || [];
-        return ks.map(function (s) { var a = s.split(','); return { d: a[0], o: num(a[1]), c: num(a[2]), h: num(a[3]), l: num(a[4]), v: num(a[5]), amt: num(a[6]) }; }).filter(function (b) { return b.o > 0 && b.c > 0; });
+      var emUrl = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + secid(code) + '&klt=' + kk + '&fqt=1&beg=' + beg + '&end=20500101&lmt=100000&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56,f57';
+      var t0 = Date.now(), done = function (bars) { State.dataStatus.latencyMs = Date.now() - t0; return bars; };
+      // 东财 → 腾讯 → 新浪（仅日K）；失败源静默，成功源写数据状态；东财失败触发 5 分钟熔断
+      var fromEm = function () {
+        return httpGet(emUrl).then(function (t) {
+          var b = parseKline(t, { silent: true, klt: kk }); if (b.length) return done(b);
+          throw new Error('东方财富K线为空');
+        });
+      };
+      var fromTencentHost = function (host) {
+        return httpGet(tencentKlineUrl(code, years, kk, host)).then(function (t) {
+          var b = parseKline(t, { silent: true, klt: kk }); if (b.length) return done(b);
+          markSrcDown(tencentHostKey(host), '腾讯行情(' + tencentHostLabel(host) + ')');
+          throw new Error('腾讯K线为空');
+        }, function (e) {
+          markSrcDown(tencentHostKey(host), '腾讯行情(' + tencentHostLabel(host) + ')');
+          throw e;
+        });
+      };
+      var fromTencent = function () {
+        var p = Promise.reject(new Error('no-host'));
+        tencentHosts().forEach(function (host) { p = p.catch(function () { return fromTencentHost(host); }); });
+        return p;
+      };
+      var fromSina = function () {
+        return httpGet(sinaKlineUrl(code, years)).then(function (t) {
+          var b = parseKline(t, { silent: true, klt: kk }); if (b.length) return done(b);
+          recordDataStatus('K线', null, '全部数据源失败：新浪K线为空'); return done([]);
+        }).catch(function (e3) { recordDataStatus('K线', null, '全部数据源失败：' + (e3 && e3.message ? e3.message : e3)); return done([]); });
+      };
+      var p = emKlineDown() ? Promise.reject(new Error('em-down')) : fromEm().catch(function () { markEmKlineDown(); throw new Error('em-fail'); });
+      return p.catch(function () {
+        return fromTencent().catch(function (e2) {
+          if (kk !== '101') { recordDataStatus('K线', null, '全部数据源失败：' + e2.message); return done([]); }
+          return fromSina();
+        });
       });
     }
   };
@@ -171,11 +289,56 @@
       // 东财按涨幅排序分页，盘中排序变动会造成跨页重复/遗漏：按代码去重
       var seen = {}, uniq = [];
       for (var i = 0; i < rows.length; i++) { var c = rows[i] && rows[i].code; if (c && !seen[c]) { seen[c] = 1; uniq.push(rows[i]); } }
-      State.snap = uniq; State.snapAt = Date.now(); State.snapLoading = null; return uniq;
+      State.snap = uniq; State.snapAt = Date.now(); State.snapLoading = null;
+      State.dataStatus.quoteSource = (API._snapSource === 'sina' ? '新浪' : '东方财富'); State.dataStatus.quoteAt = nowTime(); State.dataStatus.quoteCount = uniq.length;
+      return uniq;
     }).catch(function (e) { State.snapLoading = null; throw e; });
     return State.snapLoading;
   }
   function setStamp() { var e = $('#dataStamp'); if (e) e.textContent = '更新 ' + nowTime().slice(11); }
+  function recordDataStatus(source, v, err) {
+    var d = State.dataStatus;
+    d.source = source; d.updatedAt = nowTime();
+    if (err) { d.complete = false; d.note = '解析失败：' + err; d.totalIssues = (d.totalIssues || 0) + 1; recordError('数据解析', err); return; }
+    if (!v) return;
+    d.issues = v.issues.length;
+    d.totalIssues = (d.totalIssues || 0) + v.issues.length;
+    d.staleDays = v.staleDays;
+    d.complete = v.issues.length === 0 && v.bars.length > 0;
+    d.note = v.issues.length ? ('异常 ' + v.issues.length + ' 条：' + v.issues.slice(0, 2).map(function (x) { return x.d + ' ' + x.msg; }).join('、')) : (v.bars.length + ' 根K线校验通过');
+    if (v.staleDays != null && v.staleDays > 5) d.note += ' · 未更新 ' + v.staleDays + ' 天';
+    refreshStatusBar();
+  }
+  function statusBarHtml() {
+    var d = State.dataStatus, p = State.paper, net = State.net;
+    var dataText = d.source === '未加载' ? (d.quoteSource ? '行情已加载' : '未加载') : (d.complete ? '完整' : '异常 ' + (d.totalIssues || d.issues || 1) + ' 条');
+    var srcText = d.source === '未加载' && d.quoteSource ? (d.quoteSource + '快照 ' + (d.quoteCount || '') + ' 只') : d.source;
+    var posCnt = p && p.positions ? p.positions.length : 0;
+    var pnlText = '--', pnl = 0;
+    if (p) { pnl = paperTotal(p) - p.initCash; pnlText = (pnl >= 0 ? '+' : '') + fmt.yuan(pnl, 0); }
+    var lastErr = State.errors && State.errors.length ? (State.errors[0].kind + ' · ' + State.errors[0].msg.slice(0, 60)) : '无';
+    var aiOff = (!State.ai.apiKey || State.aiOffline);
+    var enabledStrats = (State.strategies || []).filter(function (s) { return s.enabled; });
+    var curStrat = enabledStrats.length ? enabledStrats.map(function (s) { return s.name + ' v' + s.version; }).join('、') : '模板选股（手动）';
+    var h = '<div class="card statusbar" id="statusBar">';
+    h += '<div class="row between"><b>运行状态</b><small class="muted">' + esc(nowTime()) + '</small></div>';
+    h += '<div class="sgrid">';
+    h += '<div><span>连接状态</span><b>' + esc(net.state) + '</b></div>';
+    h += '<div><span>数据状态</span><b class="' + (d.complete ? '' : 'down') + '">' + esc(dataText) + '</b></div>';
+    h += '<div><span>行情来源</span><b>' + esc(srcText) + '</b></div>';
+    h += '<div><span>数据更新</span><b>' + esc(d.updatedAt || d.quoteAt || '未更新') + '</b></div>';
+    h += '<div><span>当前策略</span><b>' + esc(curStrat) + '</b></div>';
+    h += '<div><span>运行状态</span><b>' + (p && p.halted ? '模拟策略已停止' : (State.paperBusy ? '模拟下单处理中' : (State.stability.running ? '稳定性采样中' : '正常·未启用自动交易'))) + '</b></div>';
+    h += '<div><span>模拟持仓</span><b>' + posCnt + ' 只</b></div>';
+    h += '<div><span>模拟盈亏</span><b class="' + cls(pnl) + '">' + pnlText + '</b></div>';
+    h += '</div>';
+    h += '<div class="small muted" id="dataStatusNote" style="margin-top:6px">数据说明：' + esc(d.note || '等待行情校验') + (d.staleDays != null ? ' · 最新K线距今 ' + d.staleDays + ' 天' : '') + (d.latencyMs != null ? ' · 延迟 ' + d.latencyMs + ' ms' : '') + (State.snapAt ? ' · 快照更新 ' + Math.max(0, Math.round((Date.now() - State.snapAt) / 1000)) + ' 秒前' : '') + (net.recoverMs != null ? ' · 上次断线恢复 ' + (net.recoverMs / 1000).toFixed(1) + ' 秒' : '') + '</div>';
+    h += '<div class="small muted" style="margin-top:2px" id="lastError">最近错误：' + esc(lastErr) + '</div>';
+    if (aiOff) h += '<div class="ai-offline" id="aiOffline">AI 离线（未配置或请求失败）· 模板选股与模拟盘照常运行，不依赖 AI</div>';
+    if (p && p.halted) h += '<div class="halt-bar" id="haltBar">模拟策略已停止：' + esc(p.haltReason || '资金或数据异常') + ' · 请核对成交与持仓后手动恢复</div>';
+    h += '</div>';
+    return h;
+  }
 
   /* ---------------- 小组件 ---------------- */
   function toast(msg) {
@@ -247,7 +410,7 @@
   function renderTemplates() {
     var ts = TPL().slice().sort(function (a, b) { return b.metrics.cagr - a.metrics.cagr }); if (!ts.length) { $('#view').innerHTML = '<div class="empty">模板数据缺失</div>'; return; }
     var D = window.__TEMPLATES__;
-    var h = '<div class="hero"><div class="hero-t">量化模板</div><div class="hero-s">选股标准 + 交易规则 = 一套模板<br>看回测比收益 · 按模板选今日股票 · 一键模拟</div></div>';
+    var h = statusBarHtml() + '<div class="hero"><div class="hero-t">量化模板</div><div class="hero-s">选股标准 + 交易规则 = 一套模板<br>看回测比收益 · 按模板选今日股票 · 一键模拟</div></div>';
     // 收益对比
     h += '<div class="card cmp"><div class="row between" style="margin-bottom:4px"><b>收益对比</b><small class="muted">' + esc(D.start) + ' ~ ' + esc(D.updated) + ' · 含成本</small></div>';
     h += '<div class="cmp-head"><span>模板</span><span>年化</span><span>回撤</span><span>夏普</span></div>';
@@ -310,34 +473,41 @@
     var el = $('#tsig'); el.classList.add('open'); document.body.style.overflow = 'hidden';
     renderTsig();
     var key = id + '_' + todayStr();
-    var cache = State.tsigCache || (State.tsigCache = {});
-    if (cache[key]) { State.tsig.loading = false; State.tsig.list = cache[key]; renderTsig(); return; }
+    var cache = store.get('tsigcache', {}) || {};
+    if (State.tsigForce) { delete cache[key]; store.set('tsigcache', cache); State.tsigForce = false; }
+    if (cache[key]) { State.tsig.loading = false; State.tsig.list = cache[key]; State.tsig.at = Date.now(); renderTsig(); return; }
     computeTemplateSignals(t).then(function (list) {
       cache[key] = list; State.tsig.loading = false; State.tsig.list = list; State.tsig.at = Date.now(); renderTsig();
+      var keys = Object.keys(cache).sort();
+      while (keys.length > 8) { delete cache[keys.shift()]; }
+      store.set('tsigcache', cache);
     }).catch(function (e) { State.tsig.loading = false; State.tsig.err = e.message; renderTsig(); });
   }
   function computeTemplateSignals(t) {
     var U = window.__TEMPLATES__;
     if (t.id === 'etf_rot') {
       var etfs = [['510300', '沪深300ETF'], ['510500', '中证500ETF'], ['159915', '创业板ETF'], ['518880', '黄金ETF'], ['510050', '上证50ETF'], ['512100', '中证1000ETF'], ['588000', '科创50ETF']];
-      return httpGetBatch(etfs.map(function (e) { return klineUrl(e[0]); })).then(function (texts) {
-        var sig = [];
+      return fetchKlineTexts(etfs.map(function (e) { return e[0]; })).then(function (texts) {
+        var sig = [], valid = 0;
         etfs.forEach(function (e, i) {
-          var bars = parseKline(texts[i]); if (bars.length < 201) return;
+          var bars = parseKline(texts[i], { silent: true, klt: '101' }); if (bars.length < 201) return;
+          valid++;
           var cl = bars.map(function (b) { return b.c; }), n = cl.length, last = cl[n - 1];
           var mom = last / cl[n - 21] - 1, ma = 0; for (var k = n - 200; k < n; k++) ma += cl[k]; ma /= 200;
           if (last > ma && mom > 0) sig.push({ code: e[0], name: e[1], price: last, score: mom, note: '20日 ' + fmt.pct(mom, 1) + ' · MA200 ' + fmt.num(ma, 3) });
         });
+        if (valid < 3) throw new Error('行情数据获取失败（7 只 ETF 仅 ' + valid + ' 只拿到有效K线），请稍后点「重算」重试');
         sig.sort(function (a, b) { return b.score - a.score; });
         return sig.slice(0, 2);
       });
     }
     var uni = U.universe || [];
     var nameMap = {}; uni.forEach(function (u) { nameMap[u.code] = u.name; });
-    return httpGetBatch(uni.map(function (u) { return klineUrl(u.code); })).then(function (texts) {
-      var sig = [];
+    return fetchKlineTexts(uni.map(function (u) { return u.code; })).then(function (texts) {
+      var sig = [], valid = 0;
       uni.forEach(function (u, i) {
-        var bars = parseKline(texts[i]); var n = bars.length; if (n < 61) return;
+        var bars = parseKline(texts[i], { silent: true, klt: '101' }); var n = bars.length; if (n < 61) return;
+        valid++;
         var cl = bars.map(function (b) { return b.c; });
         var last = cl[n - 1], ma20 = 0, ma60 = 0;
         for (var k = n - 20; k < n; k++) ma20 += cl[k]; ma20 /= 20;
@@ -354,6 +524,7 @@
         if (!ok) return;
         sig.push({ code: u.code, name: nameMap[u.code] || u.code, price: last, score: t.id === 'lowvol' ? -vol60 : mom60, note: t.id === 'lowvol' ? ('60日波动率 ' + (vol60 * 100).toFixed(1) + '% · 60日 ' + fmt.pct(mom60, 1) + ' · MA60 ' + fmt.num(ma60)) : ('60日 ' + fmt.pct(mom60, 1) + ' · MA20 ' + fmt.num(ma20) + ' · MA60 ' + fmt.num(ma60)) });
       });
+      if (uni.length && valid < Math.min(30, uni.length)) throw new Error('行情数据获取失败（' + uni.length + ' 只成分股中仅 ' + valid + ' 只拿到有效K线，数据源可能被限流），请稍后点「重算」重试');
       sig.sort(function (a, b) { return b.score - a.score; });
       return sig.slice(0, t.hold || 5);
     });
@@ -372,37 +543,62 @@
         h += '<div class="item" onclick="App.openStock(\'' + x.code + '\')"><div class="rank ' + (i < 3 ? 'top' : '') + '">' + (i + 1) + '</div><div class="mid"><div class="nm">' + esc(x.name) + ' <span class="cd">' + x.code + '</span></div><div class="cd">' + esc(x.note) + '</div></div><div class="rt"><div class="px">' + fmt.num(x.price) + '</div></div></div>';
       });
       h += '</div></div>';
-      h += '<button class="btn gold block" onclick="App.paperBuyBasket()">模拟等权买入这 ' + s.list.length + ' 只（各 ' + (100 / s.list.length).toFixed(1) + '%）</button>';
+      h += '<button class="btn gold block" id="btnBuyBasket" ' + (State.paperBusy ? 'disabled' : '') + ' onclick="App.paperBuyBasket()">' + (State.paperBusy ? '模拟买入处理中，请勿重复点击…' : '模拟等权买入这 ' + s.list.length + ' 只（各 ' + (100 / s.list.length).toFixed(1) + '%）') + '</button>';
       h += '<div class="note" style="margin-top:8px">买入后按模板规则跟踪：' + esc((t.rule_trade || []).slice(2).join('；')) + '。下次调仓约为 ' + (t.rebal || 5) + ' 个交易日后。</div>';
     }
     h += '<div class="row" style="margin-top:10px"><button class="btn block" onclick="App.closeTsig()">返回</button></div>';
     el.innerHTML = h;
   }
-  function reloadTsig() { if (!State.tsig) return; State.tsigCache = {}; var id = State.tsig.id; openTemplateSignals(id); }
+  function reloadTsig() { if (!State.tsig) return; State.tsigForce = true; var id = State.tsig.id; openTemplateSignals(id); }
   function paperBuyBasket() {
     var s = State.tsig; if (!s || !s.list.length) return;
-    var p = State.paper; if (!p) { toast('先去「模拟盘」创建账户（默认 10 万）'); return; }
-    var list = s.list;
-    openSheet('<div class="empty"><span class="spinner"></span> 获取行情并模拟买入…</div>');
+    if (State.paperBusy) { toast('模拟买入处理中，请勿重复点击'); return; }
+    var p = migratePaper(State.paper); if (!p) { toast('先去「模拟盘」创建账户（默认 10 万）'); return; }
+    if (p.halted) { toast('模拟策略已停止：' + (p.haltReason || '资金或数据异常')); return; }
+    var list = s.list.slice();
+    var batchId = 'basket_' + s.id + '_' + todayStr() + '_' + (s.at || 0) + '_' + list.map(function (x) { return x.code; }).join(',');
+    if ((p.orders || []).some(function (o) { return o.batchId === batchId; })) { toast('该批次模拟订单已提交过，未重复下单'); return; }
+    State.paperBusy = true; renderTsig();
+    openSheet('<div class="empty"><span class="spinner"></span> 获取行情并模拟等权买入（模拟，非真实成交）…</div>');
     API.quotes(list.map(function (x) { return x.code; })).then(function (m) {
-      var done = 0, fail = 0, budget = p.cash / list.length;
+      var cfg = tradeCfg(p);
+      // 预检：账户现金是否够每只至少买 1 手（含最低佣金）；不够就整体不下单，避免写一堆无意义的拒单记录
+      var minNeed = 0, nQuoted = 0;
       list.forEach(function (x) {
-        var q = m[x.code]; if (!q || !(q.price > 0)) { fail++; return; }
-        var price = q.price, qty = Math.floor(budget / (price * 1.0003) / 100) * 100;
-        var amt = qty * price, fee = C.buyFee(amt);
-        while (qty >= 100 && amt + fee > p.cash + 1e-6) { qty -= 100; amt = qty * price; fee = C.buyFee(amt); }
-        if (qty < 100) { fail++; return; }
-        p.cash -= amt + fee;
-        var pos = p.positions.filter(function (z) { return z.code === x.code; })[0];
-        if (pos) { var nq = pos.qty + qty; pos.cost = (pos.cost * pos.qty + amt + fee) / nq; pos.qty = nq; pos.last = price; pos.prevClose = q.prevClose; }
-        else p.positions.push({ code: x.code, name: q.name, qty: qty, cost: (amt + fee) / qty, avail: 0, availDate: todayStr(), last: price, prevClose: q.prevClose });
-        p.trades.unshift({ t: nowTime(), code: x.code, name: q.name, side: 'buy', price: price, qty: qty, amt: amt, fee: fee, pnl: null });
-        done++;
+        var q0 = m[x.code]; if (!q0 || !(q0.price > 0)) return;
+        nQuoted++;
+        var f0 = C.fillPrice(q0.price, 'buy', cfg), lotAmt = f0 * cfg.lot;
+        minNeed += lotAmt + Math.max(lotAmt * cfg.commission, cfg.minComm);
       });
-      if (p.trades.length > 300) p.trades.length = 300;
-      recordEquity(); savePaper(); closeSheet(); closeTsig(); State.tab = 'paper'; renderTab();
-      toast('已按模板模拟买入 ' + done + ' 只' + (fail ? '，' + fail + ' 只因资金/行情不足未买' : ''));
-    }).catch(function (e) { closeSheet(); toast('买入失败：' + e.message); });
+      if (nQuoted && p.cash < minNeed) {
+        State.paperBusy = false; renderTsig(); closeSheet();
+        toast('模拟资金不足：等权买入这 ' + list.length + ' 只、每只至少 1 手约需 ¥' + fmt.yuan(minNeed, 0) + '，当前可用 ¥' + fmt.yuan(p.cash, 0) + '，未生成模拟订单');
+        return;
+      }
+      // 等权预算：总资产 / 只数，且受「单笔上限 maxSingleRatio」约束（留 2% 给滑点/佣金，避免刚好越线被拒；1 只时也只买上限内）
+      var mv0 = (p.positions || []).reduce(function (a, x) { return a + x.qty * (x.last || x.cost); }, 0);
+      var equity0 = p.cash + mv0;
+      var perBudget = Math.min(p.cash / Math.max(1, list.length), cfg.maxSingleRatio < 1 ? equity0 * cfg.maxSingleRatio * 0.98 : Infinity);
+      var done = 0, fail = 0, reasons = [], remaining = list.length;
+      list.forEach(function (x) {
+        remaining--;
+        var q = m[x.code];
+        if (!q || !(q.price > 0)) { fail++; reasons.push((x.name || x.code) + ' 无行情'); return; }
+        var budget = Math.min(perBudget, p.cash);
+        var estFill = C.fillPrice(q.price, 'buy', cfg);
+        var qty = Math.floor(budget / (estFill * (1 + cfg.commission)) / cfg.lot) * cfg.lot;
+        if (!(qty >= cfg.lot)) {
+          var oneLot = estFill * cfg.lot + Math.max(estFill * cfg.lot * cfg.commission, cfg.minComm);
+          fail++; reasons.push((x.name || x.code) + ' 可用预算 ¥' + fmt.yuan(budget, 0) + '，不足 1 手（约需 ¥' + fmt.yuan(oneLot, 0) + '）'); return;
+        }
+        var r = paperExecute({ id: batchId + ':' + x.code, batchId: batchId, code: x.code, name: q.name || x.name, side: 'buy', qty: qty, refPrice: q.price, quote: q });
+        if (r.ok) done++; else { fail++; reasons.push((q.name || x.name || x.code) + '：' + (r.reason || '未知')); }
+      });
+      State.paperBusy = false; savePaper(); closeSheet(); closeTsig(); State.tab = 'paper'; renderTab();
+      toast('模拟等权买入 ' + done + ' 只' + (fail ? '，' + fail + ' 只未成交（' + reasons.slice(0, 2).join('；') + '）' : '') + ' · 模拟成交非真实交易');
+    }).catch(function (e) {
+      State.paperBusy = false; recordError('模拟等权买入', e.message); closeSheet(); renderTsig(); toast('模拟买入失败：' + e.message);
+    });
   }
 
   /* ---------------- 页面：行情 ---------------- */
@@ -410,7 +606,7 @@
     return '<div class="idx" onclick="App.openStock(\'' + q.code + '\')"><div class="nm">' + esc(q.name) + '</div><div class="val ' + cls(q.pct) + '">' + fmt.num(q.price, 2) + '</div><div class="pct ' + cls(q.pct) + '">' + fmt.pctRaw(q.pct) + '</div></div>';
   }
   function renderHome() {
-    var h = '';
+    var h = statusBarHtml();
     h += '<div class="grid2" id="idxGrid">';
     if (State.indices && State.indices.length) { State.indices.forEach(function (q) { h += idxCard(q); }); }
     else { for (var i = 0; i < 4; i++) h += '<div class="idx"><div class="nm muted">加载中…</div><div class="val muted">--</div><div class="pct muted">--</div></div>'; }
@@ -709,19 +905,136 @@
     var beg = y.getFullYear() + pad(y.getMonth() + 1) + pad(y.getDate());
     return 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + secid(code) + '&klt=101&fqt=1&beg=' + beg + '&end=20500101&lmt=100000&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56,f57';
   }
+  /* K 线多数据源：东方财富 → 腾讯（web.ifzq / proxy.finance 双域名）→ 新浪（仅日K）；任一源失败熔断 5 分钟 */
+  function klinePrefix(code) { return (/^(6|5|9)/.test(String(code)) ? 'sh' : 'sz') + code; }
+  function tencentParam(code, years, klt) {
+    var type = klt === '102' ? 'week' : (klt === '103' ? 'month' : 'day');
+    var perYear = type === 'day' ? 260 : (type === 'week' ? 55 : 14), base = type === 'day' ? 300 : 80;
+    var cnt = years > 0 ? Math.min(1500, Math.round(years * perYear) + base) : 1500;
+    return klinePrefix(code) + ',' + type + ',,,' + cnt + ',qfq';
+  }
+  function tencentKlineUrl(code, years, klt, host) {
+    var q = tencentParam(code, years, klt);
+    if (host === 'proxy') return 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=' + q;
+    return 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=' + q;
+  }
+  function tencentHosts() {
+    var hs = [];
+    if (!srcDown('txWeb')) hs.push('web');
+    if (!srcDown('txProxy')) hs.push('proxy');
+    return hs.length ? hs : ['proxy', 'web'];
+  }
+  function tencentHostLabel(h) { return h === 'proxy' ? 'proxy.finance.qq.com' : 'web.ifzq.gtimg.cn'; }
+  function tencentHostKey(h) { return h === 'proxy' ? 'txProxy' : 'txWeb'; }
+  function sinaKlineUrl(code, years) {
+    var n = years > 0 ? Math.min(1023, Math.round(years * 260) + 20) : 1023;
+    return 'https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=' + klinePrefix(code) + '&scale=240&ma=no&datalen=' + n;
+  }
+  function parseKline(t, opt) {
+    var o = opt || {}, silent = !!o.silent, klt = o.klt || '101';
+    var suffix = klt === '102' ? '周K' : (klt === '103' ? '月K' : '日K');
+    function fail(src, err) { if (!silent) recordDataStatus(src + suffix, null, err); return []; }
+    if (!t) return fail('东方财富', '空响应');
+    try {
+      var j = JSON.parse(t), raw = [], src = '东方财富', alt = false;
+      if (j && j.data && j.data.klines) {
+        raw = j.data.klines.map(function (s) { var a = s.split(','); return { d: a[0], o: num(a[1]), c: num(a[2]), h: num(a[3]), l: num(a[4]), v: num(a[5]), amt: num(a[6]) }; });
+      } else if (j && j.data && typeof j.data === 'object' && !Array.isArray(j)) {
+        // 腾讯：{code:0,data:{"sh510300":{"qfqday":[["2026-11-20","4.014","4.018","4.035","3.970","45417170.000"],...]}}}
+        var k = null; Object.keys(j.data).forEach(function (kk) { if (k == null && /^(sh|sz)\d{6}$/.test(kk)) k = kk; });
+        var node = k ? j.data[k] : null;
+        var rows = node ? (node.qfqday || node.day || node.qfqweek || node.week || node.qfqmonth || node.month || null) : null;
+        if (!rows || !rows.length) return fail('腾讯', '空数据');
+        src = '腾讯'; alt = true;
+        raw = rows.map(function (a) {
+          if (!Array.isArray(a) || a.length < 6) return { d: null, o: NaN, c: NaN, h: NaN, l: NaN, v: NaN, amt: NaN };
+          var c = num(a[2]), v = (num(a[5]) || 0) * 100; // 腾讯成交量单位为手
+          return { d: a[0], o: num(a[1]), c: c, h: num(a[3]), l: num(a[4]), v: v, amt: v * c };
+        });
+      } else if (Array.isArray(j)) {
+        // 新浪：[{day:"2026-11-20",open:"4.014",high:"4.035",low:"3.970",close:"4.018",volume:"4541716993"},...]
+        src = '新浪'; alt = true;
+        raw = j.map(function (r) {
+          if (!r || !r.day) return { d: null, o: NaN, c: NaN, h: NaN, l: NaN, v: NaN, amt: NaN };
+          var c = num(r.close), v = num(r.volume) || 0;
+          return { d: String(r.day).slice(0, 10), o: num(r.open), c: c, h: num(r.high), l: num(r.low), v: v, amt: v * c };
+        });
+      } else return fail('东方财富', '无K线字段');
+      if (!raw.length) return fail(src, 'K线为空');
+      var v = C.validateBars(raw);
+      recordDataStatus(src + suffix, v);
+      if (alt && State.dataStatus.complete) {
+        State.dataStatus.note += ' · 回退源，成交额按量×收盘估算';
+        refreshStatusBar();
+      }
+      return v.bars;
+    } catch (e) { return fail('K线源', e.message); }
+  }
+  // K 线数据源熔断（落盘，重启后仍生效，避免每次重新等失败）
+  function srcDown(k) { return Date.now() < ((State.klineSrc || {})[k] || 0); }
+  function markSrcDown(k, label) {
+    var was = srcDown(k);
+    State.klineSrc = State.klineSrc || {};
+    State.klineSrc[k] = Date.now() + 5 * 60 * 1000;
+    store.set('klsrc', State.klineSrc);
+    if (!was) appendLog('warn', '数据源', label + ' 不可用，已切换备用数据源（5 分钟内不再优先尝试）');
+  }
+  function emKlineDown() { return srcDown('em'); }
+  function markEmKlineDown() { markSrcDown('em', '东方财富K线'); }
+  // 批量取 K 线文本：东财 → 腾讯双域名 → 新浪，逐级补齐仍失败的代码（不逐个串行）
+  function usableText(t) {
+    if (!t) return false;
+    try { var j = JSON.parse(t); return Array.isArray(j) ? j.length > 0 : !!(j && (j.data || j.rc === 0)); } catch (e) { return false; }
+  }
+  function fetchKlineTexts(codes) {
+    var texts = codes.map(function () { return null; });
+    function fill(idxs, urls, hostLabel, hostKey) {
+      if (!idxs.length) return Promise.resolve([]);
+      return httpGetBatch(urls).then(function (fb) {
+        fb = fb || [];
+        var still = [], ok = 0;
+        idxs.forEach(function (i, k) {
+          var t = fb[k];
+          if (usableText(t)) { texts[i] = t; ok++; }
+          else still.push(i);
+        });
+        if (idxs.length && ok === 0 && hostKey) markSrcDown(hostKey, hostLabel);
+        return still;
+      });
+    }
+    var first = srcDown('em') ? Promise.resolve(codes.map(function (c, i) { return i; })) : httpGetBatch(codes.map(klineUrl)).then(function (arr) {
+      arr = arr || [];
+      var still = [], ok = 0;
+      codes.forEach(function (c, i) {
+        var t = arr[i];
+        if (t) { try { var j = JSON.parse(t); if (j && j.data && j.data.klines && j.data.klines.length) { texts[i] = t; ok++; return; } } catch (e) { } }
+        still.push(i);
+      });
+      if (codes.length && ok === 0) markEmKlineDown();
+      return still;
+    });
+    return first.then(function (still) {
+      var chain = Promise.resolve(still);
+      tencentHosts().forEach(function (host) {
+        chain = chain.then(function (rest) {
+          return fill(rest, rest.map(function (i) { return tencentKlineUrl(codes[i], 3, '101', host); }), '腾讯行情(' + tencentHostLabel(host) + ')', tencentHostKey(host));
+        });
+      });
+      return chain;
+    }).then(function (still) {
+      if (!still.length) return texts;
+      return fill(still, still.map(function (i) { return sinaKlineUrl(codes[i], 3); }), '新浪行情', null).then(function () { return texts; });
+    });
+  }
   function httpGetBatch(urls) {
     if (window.Q && window.Q.httpGetBatch) { try { return Promise.resolve(JSON.parse(window.Q.httpGetBatch(JSON.stringify(urls))) || []); } catch (e) { return Promise.resolve([]); } }
     return Promise.all(urls.map(function (u) { return httpGet(u).catch(function () { return null; }); }));
   }
-  function parseKline(t) {
-    if (!t) return [];
-    try { var j = JSON.parse(t); var ks = (j.data && j.data.klines) || []; return ks.map(function (s) { var a = s.split(','); return { d: a[0], o: num(a[1]), c: num(a[2]), h: num(a[3]), l: num(a[4]), v: num(a[5]), amt: num(a[6]) }; }).filter(function (b) { return b.o > 0 && b.c > 0; }); } catch (e) { return []; }
-  }
   function enrichCandidates(cands, preset, topN, basePool) {
-    return httpGetBatch(cands.map(function (x) { return klineUrl(x.code); })).then(function (texts) {
+    return fetchKlineTexts(cands.map(function (x) { return x.code; })).then(function (texts) {
       var aug = [];
       cands.forEach(function (x, i) {
-        var bars = parseKline(texts[i]); if (bars.length < 61) return;
+        var bars = parseKline(texts[i], { silent: true }); if (bars.length < 61) return;
         var cl = bars.map(function (b) { return b.c; });
         x.mom60 = cl[cl.length - 1] / cl[cl.length - 61] - 1;
         var v5 = 0, v20 = 0; for (var k = bars.length - 5; k < bars.length; k++) v5 += bars[k].v || 0; for (var k2 = bars.length - 25; k2 < bars.length - 5; k2++) v20 += bars[k2].v || 0;
@@ -775,10 +1088,9 @@
     if (State.pf && State.pf.loading) return;
     State.pf = { loading: true, run: null }; renderPick();
     var codes = r.list.map(function (x) { return x.code; });
-    var urls = codes.map(klineUrl).concat([klineUrl('510300')]);
-    httpGetBatch(urls).then(function (texts) {
-      var list = []; codes.forEach(function (c, i) { var bars = parseKline(texts[i]); if (bars.length > 200) list.push({ code: c, name: (r.list[i] || {}).name || c, bars: bars }); });
-      var benchBars = parseKline(texts[codes.length]);
+    fetchKlineTexts(codes.concat(['510300'])).then(function (texts) {
+      var list = []; codes.forEach(function (c, i) { var bars = parseKline(texts[i], { silent: true }); if (bars.length > 200) list.push({ code: c, name: (r.list[i] || {}).name || c, bars: bars }); });
+      var benchBars = parseKline(texts[codes.length], { silent: true });
       if (list.length < 3) throw new Error('能取到足够历史的股票太少（' + list.length + ' 只）');
       var out = C.rotationBacktest(list, { equal: true, rebal: 20, lookback: 1, ma: 0, priceLimit: 0.095 });
       var w = out.warmup, eq = out.equity.slice(w);
@@ -826,6 +1138,7 @@
       '<div class="stat"><div class="k">交易次数</div><div class="v">' + m.trades + '</div></div>' +
       '<div class="stat"><div class="k">胜率</div><div class="v">' + (m.winRate * 100).toFixed(0) + '%</div></div>' +
       '<div class="stat"><div class="k">盈亏比</div><div class="v">' + (m.profitFactor >= 99 ? '∞' : fmt.num(m.profitFactor, 2)) + '</div></div>' +
+      '<div class="stat"><div class="k">连续亏损</div><div class="v">' + (m.maxConsecLoss != null ? m.maxConsecLoss + ' 次' : '--') + '</div></div>' +
       '<div class="stat"><div class="k">买入持有</div><div class="v ' + cls(m.benchReturn) + '">' + fmt.pct(m.benchReturn, 1) + '</div></div>' +
       '</div>';
   }
@@ -944,6 +1257,155 @@
     return p;
   }
   function savePaper() { store.set('paper', State.paper); }
+  function migratePaper(p) {
+    if (!p) return p;
+    if (!Array.isArray(p.orders)) {
+      p.orders = (p.trades || []).slice().reverse().map(function (t) {
+        return {
+          id: 'legacy_' + t.t + '_' + t.code + '_' + t.side + '_' + t.qty,
+          batchId: null, simulated: true, status: 'filled', reason: '',
+          code: t.code, name: t.name || t.code, side: t.side, qty: t.qty,
+          refPrice: t.price, fill: t.price, amt: t.amt, fee: t.fee || 0, pnl: t.pnl == null ? null : t.pnl,
+          t: t.t, atMs: 0, createdAtUtc: '', config: {}, events: [{ status: 'filled', t: t.t }]
+        };
+      });
+      p.cfg = p.cfg || Object.assign({}, State.cfg);
+      p.halted = false; p.haltReason = '';
+      savePaper();
+    }
+    if (!p.cfg) { p.cfg = Object.assign({}, State.cfg); savePaper(); }
+    return p;
+  }
+  // 唯一模拟下单入口：幂等订单号 + 统一撮合 + 资金重放校验 + 异常即停策略
+  function paperExecute(order) {
+    var p = migratePaper(State.paper);
+    if (!p) return { ok: false, reason: '请先创建模拟账户' };
+    var nowMs = Date.now(), nowLocal = nowTime(), nowUtc = new Date().toISOString();
+    var cfg = tradeCfg(p);
+    if ((p.orders || []).some(function (x) { return x.id === order.id; })) {
+      return { ok: false, reason: '该模拟订单已提交过，未重复下单', duplicate: true };
+    }
+    if (p.halted) return { ok: false, reason: '模拟策略已停止：' + (p.haltReason || '资金或数据异常') };
+    var rec = {
+      id: order.id, batchId: order.batchId || null, simulated: true, status: 'created', reason: '',
+      code: order.code, name: order.name || order.code, side: order.side, qty: order.qty,
+      refPrice: order.refPrice, fill: null, amt: 0, fee: 0, pnl: null,
+      t: nowLocal, atMs: nowMs, createdAtUtc: nowUtc,
+      config: { commission: cfg.commission, minComm: cfg.minComm, stamp: cfg.stamp, slippage: cfg.slippage, lot: cfg.lot, maxSingleRatio: cfg.maxSingleRatio, maxPositionRatio: cfg.maxPositionRatio, maxTradesPerMin: cfg.maxTradesPerMin },
+      events: [{ status: 'created', t: nowLocal, utc: nowUtc }]
+    };
+    p.orders.push(rec); // 先占位，防止同一订单并发/重复点击
+    if (order.defer) {
+      // 挂单：在克隆账户上预检，不动真实资金；状态 created → pending → filled/cancelled
+      var probe = JSON.parse(JSON.stringify(p));
+      probe.orders = []; probe.halted = false;
+      var pr = C.simExecuteOrder(probe, Object.assign({}, rec, { id: rec.id + '_probe', quote: undefined }), cfg, order.quote, { nowMs: nowMs, todayStr: todayStr() });
+      if (!pr.ok) {
+        rec.status = 'rejected'; rec.reason = pr.reason || '预检未通过';
+        rec.events.push({ status: 'rejected', t: nowLocal, utc: nowUtc, reason: rec.reason });
+        savePaper();
+        return { ok: false, status: 'rejected', reason: rec.reason, rec: rec, duplicate: false };
+      }
+      rec.status = 'pending'; rec.reason = '挂单等待成交';
+      rec.quote = { price: order.quote.price, prevClose: order.quote.prevClose, at: order.quote.at || nowMs, name: order.quote.name || rec.name };
+      rec.events.push({ status: 'pending', t: nowLocal, utc: nowUtc, reason: '挂单等待成交' });
+      savePaper();
+      return { ok: true, status: 'pending', reason: '', rec: rec, duplicate: false };
+    }
+    var res = C.simExecuteOrder(p, rec, cfg, order.quote, { nowMs: nowMs, todayStr: todayStr() });
+    rec.status = res.status; rec.reason = res.reason || '';
+    if (res.ok) {
+      rec.fill = res.fill; rec.fee = res.fee; rec.amt = res.amt; rec.pnl = res.pnl;
+      rec.events.push({ status: 'filled', t: nowLocal, utc: nowUtc, fill: res.fill, fee: res.fee });
+      p.trades.unshift({ t: nowLocal, code: rec.code, name: rec.name, side: rec.side, price: res.fill, qty: rec.qty, amt: res.amt, fee: res.fee, pnl: res.pnl, simulated: true, orderId: rec.id, batchId: rec.batchId });
+    } else rec.events.push({ status: 'rejected', t: nowLocal, utc: nowUtc, reason: res.reason });
+    var chk = C.verifyPaperConsistency(p, cfg);
+    if (!chk.ok) {
+      p.halted = true; p.haltReason = '资金/持仓差异：' + chk.diffs.join('；');
+      rec.events.push({ status: 'halted', t: nowLocal, utc: nowUtc, reason: p.haltReason });
+      recordError('资金一致性', p.haltReason);
+    }
+    savePaper(); recordEquity();
+    return { ok: res.ok, reason: res.reason, duplicate: false, rec: rec, consistency: chk };
+  }
+  // 模拟交易生效配置：默认 < 账户创建时记录 < 当前设置（当前设置里改的滑点/佣金/仓位立刻对后续新订单生效；initCash 不覆盖账户本金）
+  function tradeCfg(p) {
+    var sc = Object.assign({}, State.cfg || {}); delete sc.initCash;
+    return Object.assign({}, C.DEFAULT_PAPER_CFG, p && p.cfg ? p.cfg : {}, sc);
+  }
+  function cfgOf(p) { return tradeCfg(p); }
+  function cancelOrder(id) {
+    var p = migratePaper(State.paper); if (!p) return;
+    var r = C.cancelPendingOrder(p, id, { nowLocal: nowTime(), nowUtc: utcIso() });
+    if (!r.ok) { toast('撤单失败：' + r.reason); return; }
+    appendLog('info', '模拟撤单', '订单 ' + id + ' 已撤销');
+    savePaper(); renderPaper(); toast('模拟挂单已撤单（未成交，资金未变动）');
+  }
+  function fillPendingOrder(id) {
+    var p = migratePaper(State.paper); if (!p) return;
+    if (p.halted) { toast('模拟策略已停止：' + (p.haltReason || '资金或数据异常')); return; }
+    var o = (p.orders || []).filter(function (x) { return x.id === id; })[0];
+    if (!o || o.status !== 'pending') { toast('只有待成交订单可以成交'); return; }
+    openSheet('<div class="empty"><span class="spinner"></span> 获取最新行情并模拟成交…</div>');
+    API.quotes([o.code]).then(function (m) {
+      var q = m[o.code];
+      if (!q || !(q.price > 0)) { closeSheet(); toast('行情无效，无法成交'); return; }
+      q.code = o.code; q.at = Date.now();
+      var chk = C.assertPendingFillable(p, id, cfgOf(p), q, { nowMs: Date.now() });
+      if (!chk.ok) { closeSheet(); toast('成交失败：' + chk.reason); return; }
+      var res = C.simExecuteOrder(p, o, cfgOf(p), q, { nowMs: Date.now(), todayStr: todayStr() });
+      if (!res.ok) { closeSheet(); toast('成交失败：' + res.reason); return; }
+      o.status = 'filled'; o.reason = ''; o.fill = res.fill; o.fee = res.fee; o.amt = res.amt; o.pnl = res.pnl; o.atMs = Date.now();
+      o.events.push({ status: 'filled', t: nowTime(), utc: utcIso(), fill: res.fill, fee: res.fee });
+      p.trades.unshift({ t: nowTime(), code: o.code, name: o.name, side: o.side, price: res.fill, qty: o.qty, amt: res.amt, fee: res.fee, pnl: res.pnl, simulated: true, orderId: o.id, batchId: o.batchId || null });
+      var chk2 = C.verifyPaperConsistency(p, cfgOf(p));
+      if (!chk2.ok) { p.halted = true; p.haltReason = '资金/持仓差异：' + chk2.diffs.join('；'); recordError('资金一致性', p.haltReason); }
+      savePaper(); recordEquity(); closeSheet(); renderPaper();
+      toast('模拟' + (o.side === 'buy' ? '买入' : '卖出') + ' ' + o.name + ' ' + o.qty + ' 股 @ ' + fmt.num(res.fill) + '（模拟成交，非真实交易）');
+    }).catch(function (e) { closeSheet(); recordError('模拟挂单成交', e.message); toast('成交失败：' + e.message); });
+  }
+  function checkPaperOnLoad() {
+    var p = migratePaper(State.paper); if (!p) return;
+    var chk = C.verifyPaperConsistency(p, tradeCfg(p));
+    if (!chk.ok && !p.halted) {
+      p.halted = true; p.haltReason = '资金/持仓差异：' + chk.diffs.join('；');
+      recordError('资金一致性', p.haltReason); savePaper();
+    }
+  }
+  function haltPaper(reason) {
+    var p = State.paper; if (!p) return;
+    p.halted = true; p.haltReason = reason || '手动一键停止';
+    savePaper(); renderPaper(); toast('模拟策略已停止，不再生成新模拟订单');
+  }
+  function resumePaper() {
+    var p = migratePaper(State.paper); if (!p) return;
+    var chk = C.verifyPaperConsistency(p, tradeCfg(p));
+    if (!chk.ok) { toast('资金/持仓仍不一致，禁止恢复：' + chk.diffs[0]); return; }
+    p.halted = false; p.haltReason = ''; savePaper(); renderPaper(); toast('对账一致，已恢复模拟策略');
+  }
+  function exportDiagnostics() {
+    var payload = {
+      version: window.Q && Q.version ? Q.version() : 'web', exportedAtUtc: new Date().toISOString(),
+      config: Object.assign({}, State.cfg, State.paper ? State.paper.cfg : {}),
+      net: State.net, dataStatus: State.dataStatus,
+      ai: { baseUrl: State.ai.baseUrl, model: State.ai.model, apiKey: '[已隐藏]', offline: State.aiOffline || !State.ai.apiKey },
+      errors: State.errors,
+      paper: State.paper ? { initCash: State.paper.initCash, cash: State.paper.cash, halted: State.paper.halted, haltReason: State.paper.haltReason, orderCount: (State.paper.orders || []).length, positions: State.paper.positions, orders: State.paper.orders, trades: State.paper.trades } : null,
+      consistency: State.paper ? C.verifyPaperConsistency(State.paper, Object.assign({}, State.cfg, State.paper.cfg || {})) : null,
+      tests: State.testResults || [],
+      logs: readLogs(100), logStats: logStats(),
+      strategies: State.strategies, runlog: State.runLogs.slice(0, 50), ailog: State.aiLog.slice(0, 50),
+      stability: { summary: stabilitySummary(), samples: State.stability.samples.slice(-48) }
+    };
+    var txt = JSON.stringify(payload, null, 2).replace(/sk-[A-Za-z0-9_\-]+/g, '[已隐藏]');
+    var blob = new Blob([txt], { type: 'application/json' });
+    var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = 'quantself_diag_' + todayStr() + '.json'; a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 3000);
+    State.lastDiagText = txt;
+    toast('诊断包已导出（密钥已隐藏）');
+    return txt;
+  }
   function paperTotal(p) { return p.cash + p.positions.reduce(function (a, pos) { return a + pos.qty * (pos.last || pos.cost); }, 0); }
   function recordEquity() {
     var p = State.paper; if (!p) return;
@@ -978,7 +1440,10 @@
     h += '<div class="row" style="margin-top:4px"><span class="' + cls(ret) + '" style="font-weight:600">' + fmt.pct(ret) + '　' + (total - p.initCash >= 0 ? '+' : '') + fmt.yuan(total - p.initCash) + '</span><span class="muted small">今日 <span class="' + cls(todayPnl) + '">' + (todayPnl >= 0 ? '+' : '') + fmt.yuan(todayPnl) + '</span>（较昨收）</span></div>';
     h += '<div class="grid3" style="margin-top:10px"><div class="stat"><div class="k">可用现金</div><div class="v sm">' + fmt.yuan(p.cash, 0) + '</div></div><div class="stat"><div class="k">持仓市值</div><div class="v sm">' + fmt.yuan(mv, 0) + '</div></div><div class="stat"><div class="k">仓位</div><div class="v sm">' + (posPct * 100).toFixed(1) + '%</div></div></div>';
     h += '<div class="grid3" style="margin-top:8px"><div class="stat"><div class="k">已实现盈亏（卖出累计）</div><div class="v sm ' + cls(p.realized || 0) + '">' + (p.realized ? (p.realized > 0 ? '+' : '') + fmt.num(p.realized, 0) : '0') + '</div></div><div class="stat"><div class="k">累计手续费</div><div class="v sm">' + fmt.num(fees, 0) + '</div></div><div class="stat"><div class="k">成交笔数</div><div class="v sm">' + p.trades.length + '</div></div></div>';
-    h += '<div class="row" style="margin-top:10px"><button class="btn gold sm" onclick="App.openTrade(\'\',\'buy\')">买入</button><button class="btn sm" onclick="App.refreshPaper(true)">刷新行情</button><button class="btn sm" onclick="App.paperConfirmReset()">重置账户</button></div></div>';
+    var chk = C.verifyPaperConsistency(p, tradeCfg(p));
+    h += '<div class="note" style="margin-top:6px" id="paperConsistency">资金对账：' + (chk.ok ? '通过（订单 ' + (p.orders || []).length + ' 笔，均与持仓/现金一致）' : '异常 · ' + esc(chk.diffs.join('；'))) + '</div>';
+    if (p.halted) h += '<div class="halt-bar" id="paperHaltBar">模拟策略已停止：' + esc(p.haltReason || '手动停止') + ' · 停止后不会生成新的模拟订单</div>';
+    h += '<div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="btn gold sm" onclick="App.openTrade(\'\',\'buy\')" ' + (p.halted ? 'disabled' : '') + '>模拟买入</button><button class="btn sm" onclick="App.refreshPaper(true)">刷新行情</button>' + (p.halted ? '<button class="btn sm blue" onclick="App.resumePaper()">对账并恢复</button>' : '<button class="btn sm red" onclick="App.haltPaper()">一键停止策略</button>') + '<button class="btn sm" onclick="App.paperConfirmReset()">重置账户</button></div></div>';
     if (hist.length >= 2) { h += '<div class="card"><h3>净值曲线 <small>' + hist.length + ' 个交易日</small></h3><canvas id="paperChart" class="chart"></canvas></div>'; }
     h += '<div class="card"><h3>持仓 <small>' + p.positions.length + ' 只</small></h3>';
     if (!p.positions.length) h += '<div class="empty">还没有持仓，去「选股」里挑一只，或者点上面「买入」</div>';
@@ -987,12 +1452,27 @@
       h += '<div class="item" onclick="App.openStock(\'' + pos.code + '\')"><div class="mid"><div class="nm">' + esc(pos.name) + '</div><div class="cd">' + pos.code + ' · 持仓 ' + pos.qty + '（可卖 ' + pos.avail + '）· 成本 ' + fmt.num(pos.cost, 3) + '</div></div><div class="rt"><div class="px ' + cls(pnl) + '">' + fmt.num(px) + '</div><div class="pc ' + cls(pnl) + '">' + fmt.pct(pnlPct) + '　' + (pnl >= 0 ? '+' : '') + fmt.num(pnl, 0) + '</div></div></div>';
     });
     h += '</div>';
+    var allOrders = (p.orders || []).slice().reverse();
+    var pendingCnt = allOrders.filter(function (o) { return o.status === 'pending'; }).length;
+    h += '<div class="card"><h3>模拟订单记录 <small>' + allOrders.length + ' 笔 · 待成交 ' + pendingCnt + '</small></h3>';
+    if (!allOrders.length) h += '<div class="empty">还没有模拟订单</div>';
+    else {
+      var stMap = { pending: '待成交', filled: '已成交', cancelled: '已撤单', rejected: '已拒绝', halted: '已停止', created: '已创建' };
+      h += '<div class="list">';
+      allOrders.slice(0, 12).forEach(function (o) {
+        h += '<div class="item" data-oid="' + esc(o.id) + '" style="padding:7px 2px"><div class="mid"><div class="sm"><span class="tag gold">模拟</span> <b class="' + (o.side === 'buy' ? 'up' : 'down') + '">' + (o.side === 'buy' ? '买入' : '卖出') + '</b> ' + esc(o.name) + ' ' + o.qty + ' 股 <span class="tag">' + (stMap[o.status] || o.status) + '</span> <span class="cd">' + esc(o.t || '') + '</span></div><div class="cd">成交价 ' + (o.fill != null ? fmt.num(o.fill, 3) : '--') + ' · 费用 ' + fmt.num(o.fee || 0) + (o.reason ? ' · ' + esc(o.reason) : '') + '</div></div>';
+        if (o.status === 'pending') h += '<div class="row"><button class="btn sm" onclick="App.fillPendingOrder(\'' + o.id + '\')">成交</button><button class="btn sm red" onclick="App.cancelOrder(\'' + o.id + '\')">撤单</button></div>';
+        h += '</div>';
+      });
+      h += '</div>';
+    }
+    h += '</div>';
     h += '<div class="card"><h3>成交记录 <small>' + p.trades.length + ' 笔</small></h3>';
     if (!p.trades.length) h += '<div class="empty">暂无成交</div>';
     else {
       h += '<div class="list">';
       p.trades.slice(0, 30).forEach(function (t) {
-        h += '<div class="item" style="padding:7px 2px"><div class="mid"><div class="sm"><b class="' + (t.side === 'buy' ? 'up' : 'down') + '">' + (t.side === 'buy' ? '买入' : '卖出') + '</b> ' + esc(t.name) + ' <span class="cd">' + esc(t.t) + '</span></div><div class="cd">' + fmt.num(t.price, 3) + ' × ' + t.qty + '　金额 ' + fmt.yuan(t.amt) + '　费用 ' + fmt.num(t.fee) + (t.pnl != null ? '　已实现盈亏 <span class="' + cls(t.pnl) + '">' + (t.pnl >= 0 ? '+' : '') + fmt.num(t.pnl) + '</span>' : '') + '</div></div></div>';
+        h += '<div class="item" style="padding:7px 2px"><div class="mid"><div class="sm"><span class="tag gold">模拟</span> <b class="' + (t.side === 'buy' ? 'up' : 'down') + '">' + (t.side === 'buy' ? '模拟买入' : '模拟卖出') + '</b> ' + esc(t.name) + ' <span class="cd">' + esc(t.t) + '</span></div><div class="cd">' + fmt.num(t.price, 3) + ' × ' + t.qty + '　金额 ' + fmt.yuan(t.amt) + '　费用 ' + fmt.num(t.fee) + (t.pnl != null ? '　已实现盈亏 <span class="' + cls(t.pnl) + '">' + (t.pnl >= 0 ? '+' : '') + fmt.num(t.pnl) + '</span>' : '') + (t.orderId ? '　订单 ' + esc(t.orderId.slice(0, 18)) : '') + '</div></div></div>';
       });
       h += '</div>';
     }
@@ -1004,8 +1484,9 @@
   }
   function paperInit() {
     var v = Number(($('#pInit').value || '').replace(/[^\d.]/g, '')); if (!(v >= 1000)) { toast('初始资金至少 1000 元'); return; }
-    State.paper = { created: todayStr(), initCash: v, cash: v, positions: [], trades: [], equityHist: [{ d: todayStr(), v: v }], realized: 0 };
-    savePaper(); renderPaper(); toast('模拟账户已创建：' + fmt.yuan(v, 0) + ' 元');
+    var cfg = Object.assign({}, State.cfg, { initCash: v });
+    State.paper = { created: todayStr(), createdAtUtc: new Date().toISOString(), initCash: v, cash: v, positions: [], trades: [], orders: [], cfg: cfg, equityHist: [{ d: todayStr(), v: v }], realized: 0, halted: false, haltReason: '' };
+    savePaper(); renderPaper(); toast('模拟账户已创建：' + fmt.yuan(v, 0) + ' 元（模拟资金）');
   }
   function paperConfirmReset() {
     openSheet('<h2>重置模拟账户</h2><div class="note">会清空当前持仓与全部成交记录，重新开始。</div><div class="row" style="margin-top:14px"><button class="btn block" onclick="App.closeSheet()">取消</button><button class="btn red block" onclick="App.paperReset()">确认重置</button></div>');
@@ -1024,9 +1505,11 @@
   function openTrade(code, side, posCode) {
     var p = State.paper;
     if (!p) { toast('请先创建模拟账户'); return; }
+    if (p.halted) { toast('模拟策略已停止：' + (p.haltReason || '资金或数据异常')); return; }
     if (side === 'sell' && !p.positions.length) { toast('没有持仓可卖'); return; }
     if (!code && side === 'sell') code = p.positions[0].code;
-    State.trade = { code: code || '', side: side, quote: null, qty: 0 };
+    var orderId = newOrderId();
+    State.trade = { code: code || '', side: side, quote: null, qty: 0, orderId: orderId, submitting: false };
     if (code) loadTradeQuote(code); else renderTradeSheet();
   }
   function loadTradeQuote(code) {
@@ -1034,9 +1517,10 @@
     API.quotes([code]).then(function (m) {
       var q = m[code];
       if (!q || !(q.price > 0)) { openSheet('<h2>没有找到行情</h2><div class="muted">请检查代码是否正确（6位数字）</div><div style="margin-top:10px"><button class="btn" onclick="App.closeSheet()">关闭</button></div>'); return; }
+      q.code = code; q.at = Date.now();
       State.trade.quote = q; State.trade.code = code; State.trade.qty = 0;
       renderTradeSheet();
-    }).catch(function (e) { openSheet('<h2>行情失败</h2><div class="muted">' + esc(e.message) + '</div>'); });
+    }).catch(function (e) { recordError('模拟交易行情', e.message); openSheet('<h2>行情失败</h2><div class="muted">' + esc(e.message) + '</div>'); });
   }
   function renderTradeSheet() {
     var p = State.paper, t = State.trade; if (!t) return;
@@ -1054,49 +1538,81 @@
     h += '<div class="field" style="margin-top:10px"><label>数量（股，100 的整数倍）</label><input id="tQty" type="number" inputmode="numeric" placeholder="如 100" oninput="App.tradeQtyInput(this.value)"></div>';
     h += '<div class="chips" style="margin-bottom:10px"><button class="chip" onclick="App.tradeQuick(0.25)">1/4</button><button class="chip" onclick="App.tradeQuick(0.33)">1/3</button><button class="chip" onclick="App.tradeQuick(0.5)">1/2</button><button class="chip" onclick="App.tradeQuick(1)">全部</button></div>';
     h += '<div class="note" id="tEst">输入数量后显示预估金额与费用</div>';
-    h += '<div class="note" style="color:#c9a227;margin-top:4px">' + (isOpen ? '交易时段内：按最新价模拟成交（仍是模拟，不保证真实可成交）。' : '当前非交易时段：将按最近收盘价模拟成交，仅供估算。') + '</div>';
-    h += '<div class="row" style="margin-top:12px"><button class="btn block" onclick="App.closeSheet()">取消</button><button class="btn ' + (isBuy ? 'red' : 'green') + ' block" onclick="App.confirmTrade()">' + (isBuy ? '确认买入' : '确认卖出') + '</button></div>';
+    var cfg = tradeCfg(p);
+    h += '<div class="note" style="color:#c9a227;margin-top:4px">' + (isOpen ? '交易时段内按最新价模拟成交' : '非交易时段按最近收盘价模拟成交') + ' · 滑点 ' + (cfg.slippage * 100).toFixed(2) + '% · 单笔≤' + Math.round(cfg.maxSingleRatio * 100) + '% · 仓位≤' + Math.round(cfg.maxPositionRatio * 100) + '% · 每分钟≤' + cfg.maxTradesPerMin + ' 笔 · 全部为模拟成交，非真实交易</div>';
+    h += '<div class="row" style="margin-top:12px"><button class="btn block" onclick="App.closeSheet()">取消</button><button class="btn block" id="btnDeferTrade" ' + (t.submitting ? 'disabled' : '') + ' onclick="App.deferTrade()">模拟挂单</button><button class="btn ' + (isBuy ? 'red' : 'green') + ' block" id="btnConfirmTrade" ' + (t.submitting ? 'disabled' : '') + ' onclick="App.confirmTrade()">' + (t.submitting ? '提交中…' : (isBuy ? '确认模拟买入' : '确认模拟卖出')) + '</button></div>';
     openSheet(h);
     if (t.qty) { var el = $('#tQty'); if (el) el.value = t.qty; updateTradeEst(); }
   }
   function lookupTrade() { var c = ($('#tCode').value || '').trim(); if (!/^\d{6}$/.test(c)) { toast('请输入6位代码'); return; } State.trade.code = c; loadTradeQuote(c); }
   function relookupTrade() { State.trade = { code: '', side: State.trade.side, quote: null, qty: 0 }; renderTradeSheet(); }
+  function newOrderId() { return 'ord_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8); }
   function maxQty() {
-    var p = State.paper, t = State.trade, q = t.quote; if (!q) return 0;
-    if (t.side === 'buy') return Math.floor(p.cash / (q.price * 1.0003) / 100) * 100;
-    var pos = p.positions.filter(function (x) { return x.code === t.code; })[0]; return pos ? Math.floor(pos.avail / 100) * 100 : 0;
+    var p = State.paper, t = State.trade, q = t.quote; if (!q || !p) return 0;
+    var cfg = tradeCfg(p);
+    if (t.side === 'buy') {
+      var fill = C.fillPrice(q.price, 'buy', cfg);
+      var qty = Math.floor((p.cash || 0) / Math.max(0.01, fill * (1 + cfg.commission)) / cfg.lot) * cfg.lot;
+      // 用含最低佣金的真实费用回退，保证「全部」不会因费用被拒
+      while (qty > 0 && qty * fill + C.feeOf(qty * fill, 'buy', cfg, C.isFundCode(t.code)) > p.cash + 1e-9) qty -= cfg.lot;
+      return Math.max(0, qty);
+    }
+    var pos = p.positions.filter(function (x) { return x.code === t.code; })[0]; return pos ? Math.floor(pos.avail / cfg.lot) * cfg.lot : 0;
   }
   function tradeQtyInput(v) { State.trade.qty = Math.floor((Number(v) || 0) / 100) * 100; updateTradeEst(); }
   function tradeQuick(f) { var mq = maxQty(); var q = Math.floor(mq * f / 100) * 100; State.trade.qty = q; var el = $('#tQty'); if (el) el.value = q; updateTradeEst(); }
   function updateTradeEst() {
     var t = State.trade, q = t && t.quote, el = $('#tEst'); if (!el || !q) return;
-    var qty = t.qty || 0, amt = qty * q.price, fee = t.side === 'buy' ? C.buyFee(amt) : C.sellFee(amt);
+    var p = State.paper || {}, cfg = tradeCfg(p);
+    var qty = t.qty || 0;
     if (!qty) { el.textContent = '最多可' + (t.side === 'buy' ? '买' : '卖') + ' ' + maxQty() + ' 股'; return; }
-    el.innerHTML = '预估金额 ' + fmt.yuan(amt) + ' 元　费用 ' + fmt.yuan(fee) + ' 元　' + (t.side === 'buy' ? '合计需 ' + fmt.yuan(amt + fee) + ' 元（可用 ' + fmt.yuan(State.paper.cash) + '）' : '预计到账 ' + fmt.yuan(amt - fee) + ' 元');
+    var fill = C.fillPrice(q.price, t.side, cfg), amt = qty * fill, fee = C.feeOf(amt, t.side, cfg, C.isFundCode(t.code));
+    el.innerHTML = '预估成交价 <b>' + fmt.num(fill, 3) + '</b>（含滑点 ' + (cfg.slippage * 100).toFixed(2) + '%）　金额 ' + fmt.yuan(amt) + ' 元　费用 ' + fmt.yuan(fee) + ' 元　' + (t.side === 'buy' ? '合计需 ' + fmt.yuan(amt + fee) + ' 元（可用 ' + fmt.yuan(p.cash || 0) + '）' : '预计到账 ' + fmt.yuan(amt - fee) + ' 元');
   }
   function confirmTrade() {
     var p = State.paper, t = State.trade; if (!p || !t || !t.quote) return;
-    var q = t.quote, price = q.price, qty = Math.floor((Number(($('#tQty') || {}).value) || t.qty || 0) / 100) * 100;
+    if (t.submitting) { toast('该模拟订单提交中，请勿重复点击'); return; }
+    var q = t.quote, qty = Math.floor((Number(($('#tQty') || {}).value) || t.qty || 0) / 100) * 100;
     if (!(qty >= 100)) { toast('数量至少 100 股'); return; }
-    var amt = qty * price, fee, pnl = null;
-    if (t.side === 'buy') {
-      fee = C.buyFee(amt); if (amt + fee > p.cash + 1e-6) { toast('现金不足，最多可买 ' + maxQty() + ' 股'); return; }
-      p.cash -= amt + fee;
-      var pos = p.positions.filter(function (x) { return x.code === t.code; })[0];
-      if (pos) { var newQty = pos.qty + qty; pos.cost = (pos.cost * pos.qty + amt + fee) / newQty; pos.qty = newQty; pos.last = price; }
-      else p.positions.push({ code: t.code, name: q.name, qty: qty, cost: (amt + fee) / qty, avail: 0, availDate: todayStr(), last: price, prevClose: q.prevClose });
-    } else {
-      pos = p.positions.filter(function (x) { return x.code === t.code; })[0];
-      if (!pos) { toast('没有持仓'); return; }
-      if (qty > pos.avail) { toast('可卖数量不足（' + pos.avail + ' 股，T+1）'); return; }
-      fee = C.sellFee(amt); pnl = (price - pos.cost) * qty - fee;
-      p.cash += amt - fee; pos.qty -= qty; pos.avail -= qty; p.realized = (p.realized || 0) + pnl;
-      if (pos.qty <= 0) p.positions = p.positions.filter(function (x) { return x !== pos; });
+    if (t.lastFailAt && Date.now() - t.lastFailAt < 2000 && t.lastFailQty === qty && t.lastFailSide === t.side) { toast('该模拟订单刚提交过（已拒绝），未重复下单；修改数量后可重试'); return; }
+    t.submitting = true;
+    var btn = $('#btnConfirmTrade'); if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      var r = paperExecute({ id: t.orderId, code: t.code, name: q.name, side: t.side, qty: qty, refPrice: q.price, quote: q });
+      if (!r.ok) {
+        t.submitting = false; if (btn) { btn.disabled = false; btn.textContent = t.side === 'buy' ? '确认模拟买入' : '确认模拟卖出'; }
+        if (!r.duplicate) { t.lastFailAt = Date.now(); t.lastFailQty = qty; t.lastFailSide = t.side; t.orderId = newOrderId(); }
+        toast('模拟' + (t.side === 'buy' ? '买入' : '卖出') + '失败：' + r.reason);
+        return;
+      }
+      closeSheet(); renderPaper();
+      toast('模拟' + (t.side === 'buy' ? '买入' : '卖出') + ' ' + q.name + ' ' + qty + ' 股 @ ' + fmt.num(r.rec.fill) + '（模拟成交，非真实交易）');
+    } catch (e) {
+      t.submitting = false; if (btn) { btn.disabled = false; btn.textContent = t.side === 'buy' ? '确认模拟买入' : '确认模拟卖出'; }
+      recordError('模拟下单', e.message); toast('模拟下单异常：' + e.message);
     }
-    p.trades.unshift({ t: nowTime(), code: t.code, name: q.name, side: t.side, price: price, qty: qty, amt: amt, fee: fee, pnl: pnl });
-    if (p.trades.length > 300) p.trades.length = 300;
-    recordEquity(); savePaper(); closeSheet(); renderPaper();
-    toast((t.side === 'buy' ? '买入 ' : '卖出 ') + q.name + ' ' + qty + ' 股 @ ' + fmt.num(price) + (marketOpenNow() ? '' : '（非交易时段·按收盘价模拟）'));
+  }
+  function deferTrade() {
+    var p = State.paper, t = State.trade; if (!p || !t || !t.quote) return;
+    if (t.submitting) { toast('该模拟订单提交中，请勿重复点击'); return; }
+    var q = t.quote, qty = Math.floor((Number(($('#tQty') || {}).value) || t.qty || 0) / 100) * 100;
+    if (!(qty >= 100)) { toast('数量至少 100 股'); return; }
+    if (t.lastFailAt && Date.now() - t.lastFailAt < 2000 && t.lastFailQty === qty && t.lastFailSide === t.side) { toast('该模拟订单刚提交过（已拒绝），未重复下单；修改数量后可重试'); return; }
+    t.submitting = true;
+    var btn = $('#btnDeferTrade'); if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      var r = paperExecute({ id: t.orderId + '_p', code: t.code, name: q.name, side: t.side, qty: qty, refPrice: q.price, quote: q, defer: true });
+      if (!r.ok) {
+        t.submitting = false; if (btn) { btn.disabled = false; btn.textContent = '模拟挂单'; }
+        if (!r.duplicate) { t.lastFailAt = Date.now(); t.lastFailQty = qty; t.lastFailSide = t.side; t.orderId = newOrderId(); }
+        toast('模拟挂单失败：' + r.reason); return;
+      }
+      closeSheet(); renderPaper();
+      toast('模拟挂单已创建（待成交），可在模拟盘撤单或按现价模拟成交');
+    } catch (e) {
+      t.submitting = false; if (btn) { btn.disabled = false; btn.textContent = '模拟挂单'; }
+      recordError('模拟挂单', e.message); toast('模拟挂单异常：' + e.message);
+    }
   }
 
   /* ---------------- 页面：AI ---------------- */
@@ -1142,17 +1658,62 @@
     if (/opencode\.ai/.test(ai.baseUrl || '')) { if (!ai.session) ai.session = newAiSession(); h['x-opencode-session'] = ai.session; }
     return h;
   }
-  function callAI(msgs) {
-    var ai = State.ai;
+  function pushAiLog(rec) {
+    var e = Object.assign({ atUtc: utcIso(), atLocal: nowTime() }, rec);
+    State.aiLog.unshift(e);
+    if (State.aiLog.length > 100) State.aiLog.length = 100;
+    store.set('ailog', State.aiLog);
+  }
+  function aiTimeoutAfter(ms) {
+    return new Promise(function (_, rej) { setTimeout(function () { rej(new Error('AI 请求超时（' + ms + 'ms）')); }, ms); });
+  }
+  function aiRequestOnce(msgs) {
+    var ai = State.ai, ms = State.aiCfg.timeoutMs || 20000, t0 = Date.now();
     var body = JSON.stringify({ model: ai.model, messages: msgs, temperature: Number(ai.temp) || 0.4, stream: false });
-    return httpPost(aiEndpoint(), aiHeaders(ai), body).then(function (t) {
-      var j; try { j = JSON.parse(t); } catch (e) { throw new Error('返回异常：' + String(t).slice(0, 120)); }
-      if (j.__err) throw new Error(j.__err + (j.__body ? ' ' + j.__body : ''));
-      if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
-      var c = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
-      if (!c) throw new Error('模型未返回内容');
-      return c;
-    });
+    // 真机桥接耗时：httpPostTimeout 由 Java 侧设置连接/读取超时；桥接为同步调用时再按耗时兜底判定超时
+    return Promise.race([httpPost(aiEndpoint(), aiHeaders(ai), body, ms).then(function (t) {
+      if (Date.now() - t0 > ms) throw new Error('AI 请求超时（' + ms + 'ms）');
+      return t;
+    }), aiTimeoutAfter(ms)]);
+  }
+  // AI 统一入口：缓存（不重复扣费/不重复记录）/ 限流 / 超时 / 重试 / 失败降级 / 每次输出留痕
+  function callAI(msgs, opts) {
+    var ai = State.ai, oc = opts || {}, t0 = Date.now();
+    var key = C.aiCacheKey(ai.model, msgs), cache = State.aiCache[key];
+    if (!oc.noCache && cache && Date.now() - cache.at < (State.aiCfg.cacheTtlMs || 600000)) {
+      pushAiLog({ model: ai.model, baseUrl: ai.baseUrl, input: msgs, raw: '(cache)', parsed: String(cache.content).slice(0, 500), ms: 0, cached: true, ok: true });
+      State.aiOffline = false;
+      return Promise.resolve(cache.content);
+    }
+    var lim = C.aiLimiterCheck(State.aiCalls, Date.now(), State.aiCfg);
+    if (!lim.ok) {
+      pushAiLog({ model: ai.model, baseUrl: ai.baseUrl, input: msgs, raw: '', parsed: lim.reason, ms: 0, ok: false, error: lim.reason });
+      return Promise.reject(new Error(lim.reason));
+    }
+    State.aiCalls = lim.times;
+    var maxRetries = State.aiCfg.retries == null ? 1 : State.aiCfg.retries, attempt = 0;
+    function run() {
+      return aiRequestOnce(msgs).then(function (t) {
+        var parsed;
+        try { parsed = JSON.parse(t); } catch (e) { throw { msg: '返回异常：' + String(t).slice(0, 120), raw: t }; }
+        if (parsed.__err) throw { msg: parsed.__err + (parsed.__body ? ' ' + parsed.__body : ''), raw: t };
+        if (parsed.error) throw { msg: parsed.error.message || JSON.stringify(parsed.error), raw: t };
+        var c = parsed.choices && parsed.choices[0] && parsed.choices[0].message && parsed.choices[0].message.content;
+        if (!c) throw { msg: '模型未返回内容', raw: t };
+        State.aiCache[key] = { at: Date.now(), content: c };
+        State.aiOffline = false;
+        pushAiLog({ model: ai.model, baseUrl: ai.baseUrl, input: msgs, raw: String(t).slice(0, 2000), parsed: String(c).slice(0, 500), ms: Date.now() - t0, attempt: attempt + 1, ok: true });
+        return c;
+      }).catch(function (e) {
+        var msg = e && e.msg ? e.msg : (e && e.message ? e.message : String(e));
+        if (C.shouldRetryAi(msg, attempt, maxRetries)) { attempt++; return run(); }
+        State.aiOffline = true;
+        pushAiLog({ model: ai.model, baseUrl: ai.baseUrl, input: msgs, raw: e && e.raw ? String(e.raw).slice(0, 1000) : '', parsed: '', ms: Date.now() - t0, attempt: attempt + 1, ok: false, error: msg });
+        recordError('AI 接口', msg);
+        throw new Error(msg);
+      });
+    }
+    return run();
   }
   function renderAI() {
     var ai = State.ai, h = '';
@@ -1189,11 +1750,14 @@
   }
   function clearChat() { State.chat = []; store.set('chat', State.chat); renderAI(); }
   function finishStream(err) {
+    if (!State.aiBusy) return; // 防止 done/error 双重回调重复生成记录
+    if (State.aiStreamTimer) { clearTimeout(State.aiStreamTimer); State.aiStreamTimer = null; }
     var content = State.aiStream || '';
     State.aiBusy = false; State.aiStream = ''; State.aiErr = '';
     if (err && !content) content = '请求失败：' + err + '\n\n请检查 API 地址、Key、模型名与网络。';
     else if (err) content = content + '\n\n（中断：' + err + '）';
     if (content) { State.chat.push({ role: 'assistant', content: content, t: Date.now(), err: err ? true : undefined }); store.set('chat', State.chat); }
+    pushAiLog({ model: State.ai.model, baseUrl: State.ai.baseUrl, input: State.aiLastInput || [], raw: String(content).slice(0, 1000), parsed: String(content).slice(0, 500), ms: Date.now() - (State.aiT0 || Date.now()), ok: !err, error: err || '', stream: true });
     if (State.tab === 'ai') renderAI();
   }
   function sendAI(text) {
@@ -1202,80 +1766,518 @@
     State.chat.push({ role: 'user', content: text, t: Date.now() });
     if (State.chat.length > 60) State.chat = State.chat.slice(-60);
     State.aiBusy = true; State.aiStream = ''; State.aiT0 = Date.now(); store.set('chat', State.chat);
+    State.chat[State.chat.length - 1].atUtc = utcIso();
     if (State.tab === 'ai') renderAI(); else { State.tab = 'ai'; renderTab(); }
     var msgs = [{ role: 'system', content: SYS_PROMPT + '\n\n以下是 App 里此刻的真实数据快照（只可据此分析，不要编造）：\n' + buildContext() }];
     State.chat.slice(-8).forEach(function (m) { if (m.role === 'user' || m.role === 'assistant') msgs.push({ role: m.role, content: m.content }); });
+    State.aiLastInput = msgs;
     var ai = State.ai, headers = aiHeaders(ai);
     if (window.Q && window.Q.httpPostStream) {
       // 安卓桥接流式输出（SSE）：模型吐一个字，页面更新一次
+      State.aiStreamTimer = setTimeout(function () { State.aiOffline = true; recordError('AI 流式', '请求超时'); finishStream('超时'); }, State.aiCfg.timeoutMs || 20000);
       window.__aiDelta = function (txt) {
+        if (!State.aiBusy) return;
         State.aiStream += txt;
         var el = document.querySelector('#streamBub');
         if (el) { el.innerHTML = mdLite(State.aiStream); if (State.tab === 'ai') window.scrollTo(0, document.body.scrollHeight); }
       };
-      window.__aiDone = function () { finishStream(null); };
-      window.__aiError = function (msg) { finishStream(msg || '请求失败'); };
+      window.__aiDone = function () { State.aiOffline = false; finishStream(null); };
+      window.__aiError = function (msg) { State.aiOffline = true; recordError('AI 流式', msg); finishStream(msg || '请求失败'); };
       try { Q.httpPostStream(aiEndpoint(), JSON.stringify(headers), JSON.stringify({ model: ai.model, messages: msgs, temperature: Number(ai.temp) || 0.4, stream: true })); }
       catch (e) { finishStream(e.message); }
       return;
     }
     callAI(msgs).then(function (reply) {
-      State.aiBusy = false; State.aiStream = ''; State.chat.push({ role: 'assistant', content: reply, t: Date.now() }); store.set('chat', State.chat);
+      if (State.aiStreamTimer) { clearTimeout(State.aiStreamTimer); State.aiStreamTimer = null; }
+      State.aiBusy = false; State.aiStream = ''; State.chat.push({ role: 'assistant', content: reply, t: Date.now(), atUtc: utcIso() }); store.set('chat', State.chat);
       if (State.tab === 'ai') renderAI();
     }).catch(function (e) {
-      State.aiBusy = false; State.aiStream = ''; State.chat.push({ role: 'assistant', content: '请求失败：' + e.message + '\n\n请检查 API 地址、Key、模型名与网络。', t: Date.now(), err: true }); store.set('chat', State.chat);
+      State.aiOffline = true;
+      State.aiBusy = false; State.aiStream = ''; State.chat.push({ role: 'assistant', content: '请求失败：' + e.message + '\n\n请检查 API 地址、Key、模型名与网络。', t: Date.now(), err: true, atUtc: utcIso() }); store.set('chat', State.chat);
       if (State.tab === 'ai') renderAI();
     });
   }
   function testAI() {
     var base = ($('#aiBase') || {}).value, model = ($('#aiModel') || {}).value, key = ($('#aiKey') || {}).value;
     if (!base || !model || !key) { toast('三项都要填'); return; }
-    var old = State.ai; State.ai = { baseUrl: base.trim(), model: model.trim(), apiKey: key.trim(), temp: old.temp };
+    var old = State.ai; State.ai = Object.assign({}, old, { baseUrl: base.trim(), model: model.trim(), apiKey: key.trim() });
     toast('正在测试连接…');
-    callAI([{ role: 'user', content: '只回复两个字：正常' }]).then(function (r) { toast('连接成功：' + String(r).slice(0, 20)); }).catch(function (e) { toast('连接失败：' + e.message); });
+    callAI([{ role: 'user', content: '只回复两个字：正常' }], { noCache: true }).then(function (r) { toast('连接成功：' + String(r).slice(0, 20)); }).catch(function (e) { toast('连接失败：' + e.message); });
   }
   function aiAsk(text) { closeSheet(); State.tab = 'ai'; renderTab(); sendAI(text); }
   function aiPick() {
-    if (!State.sel.result) return;
+    if (!State.sel.result) { toast('还没有选股结果：请先在「选股」里点一次「开始选股」'); return; }
     var r = State.sel.result;
     var list = r.list.slice(0, 10).map(function (x, i) { return (i + 1) + '. ' + x.name + '(' + x.code + ') 评分' + x.score.toFixed(2) + ' 60日' + fmt.pctRaw(x.mom60, 1) + ' 主力净占比' + (x.mainRatio != null ? fmt.pctRaw(x.mainRatio, 1) : '--') + ' PE' + fmt.num(x.pe, 1) + ' 行业' + (x.industry || '--'); }).join('\n');
     aiAsk('这是今天「' + r.presetName + '」策略选出的前 10 只（全市场 ' + (State.snap ? State.snap.length : '--') + ' 只中筛出 ' + r.poolSize + ' 只候选）：\n' + list + '\n\n请解读：1) 这批股票体现什么风格、是否拥挤；2) 其中哪 3 只值得重点跟踪及理由；3) 最大风险与需要补充验证的数据。');
   }
   function aiStrat() {
-    var r = State.strat.run; if (!r || !r.metrics) return;
+    var r = State.strat.run; if (!r || !r.metrics) { toast('还没有回测结果：请先点一次「运行回测」'); return; }
     var m = r.metrics;
     aiAsk('我刚回测了 ' + r.code + '（' + State.strat.name + '）用「' + C.STRATS[State.strat.key].name + '」策略，参数 ' + JSON.stringify(State.strat.params[State.strat.key]) + '。结果：总收益 ' + fmt.pct(m.totalReturn, 1) + '，年化 ' + fmt.pct(m.cagr, 1) + '，最大回撤 ' + fmt.pct(m.mdd, 1) + '，夏普 ' + fmt.num(m.sharpe) + '，交易 ' + m.trades + ' 次，胜率 ' + (m.winRate * 100).toFixed(0) + '%，盈亏比 ' + fmt.num(m.profitFactor) + '，同期买入持有 ' + fmt.pct(m.benchReturn, 1) + '。请点评：这个结果可信吗？有没有过拟合迹象？如果放进模拟盘跟单，需要注意什么？');
   }
   function aiRot() {
-    var rr = State.strat.rotRun; if (!rr || !rr.metrics) return;
+    var rr = State.strat.rotRun; if (!rr || !rr.metrics) { toast('还没有轮动回测结果：请先点一次「运行轮动回测」'); return; }
     var m = rr.metrics;
     aiAsk('我刚回测了 ETF 动量轮动策略（池子：' + rr.names.join('、') + '；参数 ' + JSON.stringify(State.strat.rotParams) + '）。结果：总收益 ' + fmt.pct(m.totalReturn, 1) + '，年化 ' + fmt.pct(m.cagr, 1) + '，最大回撤 ' + fmt.pct(m.mdd, 1) + '，夏普 ' + fmt.num(m.sharpe) + '，成交 ' + rr.trades.length + ' 笔，同期沪深300ETF 买入持有 ' + fmt.pct(m.benchReturn, 1) + '。请点评：它的收益来源、失效场景、参数是否过拟合，以及放进模拟盘跟踪时该看哪些指标。');
   }
 
+  /* ---------------- 页面：策略中心（创建/编辑/复制/删除/启停/参数版本/运行记录） ---------------- */
+  function strategyTypeName(t) { return ({ template: '模板策略', single: '单标的策略', rot: 'ETF轮动策略' })[t] || t; }
+  function seedStrategies() {
+    if (State.strategies && State.strategies.length) return;
+    State.strategies = (TPL() || []).map(function (t) {
+      return C.createStrategy({ id: 'st_tpl_' + t.id, name: t.name, type: 'template', templateId: t.id, params: {} }, utcIso());
+    });
+    store.set('strategies', State.strategies);
+  }
+  function stratById(id) { return (State.strategies || []).filter(function (s) { return s.id === id; })[0]; }
+  function saveStrategies() { store.set('strategies', State.strategies); refreshStatusBar(); }
+  function pushRunLog(rec) {
+    var r = Object.assign({ atUtc: utcIso(), atLocal: nowTime() }, rec);
+    State.runLogs.unshift(r);
+    if (State.runLogs.length > 200) State.runLogs.length = 200;
+    store.set('runlog', State.runLogs);
+  }
+  function strategySummary(s) {
+    if (s.type === 'template') { var t = tplById(s.templateId); return '模板：' + (t ? t.name : (s.templateId || '未指定')); }
+    if (s.type === 'single') { var d = C.STRATS[s.stratKey]; return '标的 ' + s.code + ' · ' + (d ? d.name : s.stratKey) + ' · 参数 ' + JSON.stringify(s.params || {}); }
+    return '7 只 ETF 动量轮动 · 参数 ' + JSON.stringify(s.params || {});
+  }
+  function renderStrategy() {
+    var list = State.strategies || [];
+    var h = statusBarHtml();
+    h += '<div class="hero"><div class="hero-t">策略中心</div><div class="hero-s">创建/编辑/复制/删除/启停 · 参数版本与回滚 · 每次运行留档（策略ID/版本/参数/时间/输入/输出/错误）</div></div>';
+    h += '<div class="row" style="margin-bottom:10px"><button class="btn gold" style="flex:1" onclick="App.openStrategyEditor(\'\')">＋ 新建策略</button><button class="btn sm" onclick="App.openStrategyLogs()">全部运行记录</button><button class="btn sm" onclick="App.openAILog()">AI 调用记录</button></div>';
+    if (!list.length) h += '<div class="card"><div class="empty">还没有策略，点上面「新建策略」或刷新恢复默认模板策略</div></div>';
+    list.forEach(function (s) {
+      h += '<div class="card scard" data-sid="' + esc(s.id) + '">';
+      h += '<div class="row between" style="align-items:flex-start"><div class="mid"><div class="nm"><b>' + esc(s.name) + '</b> <span class="tag">' + strategyTypeName(s.type) + '</span> <span class="tag gold">v' + s.version + '</span> <span class="tag ' + (s.enabled ? 'gold' : '') + '">' + (s.enabled ? '已启用' : '已停用') + '</span></div><div class="cd small muted" style="margin-top:3px">' + esc(strategySummary(s)) + '</div></div></div>';
+      h += '<div class="row" style="margin-top:8px;flex-wrap:wrap"><button class="btn sm ' + (s.enabled ? '' : 'gold') + '" onclick="App.toggleStrategy(\'' + s.id + '\')">' + (s.enabled ? '停用' : '启用') + '</button><button class="btn sm blue" onclick="App.runStrategy(\'' + s.id + '\')">运行</button><button class="btn sm" onclick="App.editStrategy(\'' + s.id + '\')">编辑</button><button class="btn sm" onclick="App.cloneStrategyUI(\'' + s.id + '\')">复制</button><button class="btn sm" onclick="App.openStrategyVersions(\'' + s.id + '\')">版本 ' + (s.versions || []).length + '</button><button class="btn sm red" onclick="App.delStrategyConfirm(\'' + s.id + '\')">删除</button></div>';
+      h += '</div>';
+    });
+    h += '<div class="card"><h3>最近运行记录 <small>' + State.runLogs.length + ' 条</small></h3>';
+    if (!State.runLogs.length) h += '<div class="note">运行任意策略后，这里会保存策略ID、版本、参数、时间、输入数据、输出结果和错误信息。</div>';
+    else {
+      h += '<div class="list">';
+      State.runLogs.slice(0, 8).forEach(function (r) {
+        h += '<div class="item" style="padding:7px 2px"><div class="mid"><div class="sm"><b>' + esc(r.strategyName) + '</b> <span class="tag">v' + r.strategyVersion + '</span> <span class="cd">' + esc(r.atLocal) + '</span></div><div class="cd">' + esc(r.error ? ('失败：' + r.error) : (r.summary || '')) + '</div></div></div>';
+      });
+      h += '</div>';
+    }
+    h += '</div>';
+    h += '<div class="disclaimer">策略为本地配置，保存在本机；回测与选股均为历史数据模拟，不代表未来收益。</div>';
+    $('#view').innerHTML = h;
+  }
+  function strategyFormHtml(f) {
+    var isEdit = !!f.id, h = '';
+    h += '<h2><span>' + (isEdit ? '编辑策略' : '新建策略') + '</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
+    h += '<div class="field"><label>策略名称</label><input id="stName" value="' + esc(f.name || '') + '" placeholder="如：低波稳健-自用"></div>';
+    if (!isEdit) {
+      h += '<div class="field"><label>类型</label><select id="stType" onchange="App.stTypeChanged()">';
+      ['template', 'single', 'rot'].forEach(function (t) { h += '<option value="' + t + '" ' + (f.type === t ? 'selected' : '') + '>' + strategyTypeName(t) + '</option>'; });
+      h += '</select></div>';
+    } else h += '<div class="note" style="margin-bottom:8px">类型：' + strategyTypeName(f.type) + '（编辑时不可改类型）</div>';
+    if (f.type === 'template') {
+      h += '<div class="field"><label>选择模板</label><select id="stTpl">';
+      TPL().forEach(function (t) { h += '<option value="' + t.id + '" ' + (f.templateId === t.id ? 'selected' : '') + '>' + esc(t.name) + (t.readonly ? '（只读对照）' : '') + '</option>'; });
+      h += '</select></div>';
+    } else if (f.type === 'single') {
+      h += '<div class="field"><label>标的代码（6 位）</label><input id="stCode" value="' + esc(f.code || '510300') + '" inputmode="numeric"></div>';
+      h += '<div class="field"><label>策略</label><select id="stKey" onchange="App.stTypeChanged()">';
+      Object.keys(C.STRATS).forEach(function (k) { h += '<option value="' + k + '" ' + (f.stratKey === k ? 'selected' : '') + '>' + esc(C.STRATS[k].name) + '</option>'; });
+      h += '</select></div><div class="grid3">';
+      var sk = f.stratKey || 'dualMA', defs = C.STRATS[sk] ? C.STRATS[sk].params : [];
+      defs.forEach(function (p) { var v = f.params && f.params[p.k] != null ? f.params[p.k] : p.def; h += '<div class="field" style="margin:0"><label>' + esc(p.label) + '</label><input id="stParam_' + p.k + '" type="number" value="' + v + '" min="' + p.min + '" max="' + p.max + '"></div>'; });
+      h += '</div>';
+    } else {
+      var rp = Object.assign({ lookback: 20, hold: 2, ma: 200, rebal: 5 }, f.params || {});
+      h += '<div class="grid4">';
+      [['lookback', '动量天数', 5, 120], ['hold', '持有只数', 1, 4], ['ma', '均线过滤', 0, 250], ['rebal', '调仓间隔', 1, 60]].forEach(function (x) {
+        h += '<div class="field" style="margin:0"><label>' + x[1] + '</label><input id="stParam_' + x[0] + '" type="number" value="' + rp[x[0]] + '" min="' + x[2] + '" max="' + x[3] + '"></div>';
+      });
+      h += '</div>';
+    }
+    h += '<div class="field" style="margin-top:8px"><label>版本备注（可选）</label><input id="stNote" placeholder="如：调参/研究记录"></div>';
+    h += '<button class="btn gold block" onclick="App.saveStrategyForm(\'' + (f.id || '') + '\')">' + (isEdit ? '保存（参数变化自动升版本）' : '创建策略') + '</button>';
+    return h;
+  }
+  function stFormToDraft(f) {
+    var d = Object.assign({}, f || {});
+    var n = $('#stName'); if (n) d.name = n.value;
+    var t = $('#stType'); if (t) d.type = t.value;
+    var tp = $('#stTpl'); if (tp) d.templateId = tp.value;
+    var c = $('#stCode'); if (c) d.code = (c.value || '').trim();
+    var k = $('#stKey'); if (k) d.stratKey = k.value;
+    var p = {};
+    if (d.type === 'single' && C.STRATS[d.stratKey]) C.STRATS[d.stratKey].params.forEach(function (x) { var el = $('#stParam_' + x.k); p[x.k] = el ? Math.max(x.min, Math.min(x.max, Number(el.value) || x.def)) : x.def; });
+    if (d.type === 'rot') [['lookback', 5, 120], ['hold', 1, 4], ['ma', 0, 250], ['rebal', 1, 60]].forEach(function (x) { var el = $('#stParam_' + x[0]); p[x[0]] = el ? Math.max(x[1], Math.min(x[2], Math.round(Number(el.value)) || x[1])) : 20; });
+    if (d.type !== 'template') d.params = p;
+    var note = $('#stNote'); if (note) d.note = note.value;
+    return d;
+  }
+  function openStrategyEditor(id) {
+    if (id) { var s = stratById(id); if (!s) return; State.stFormDraft = JSON.parse(JSON.stringify(s)); openSheet(strategyFormHtml(State.stFormDraft)); return; }
+    State.stFormDraft = { type: 'single', name: '', templateId: (TPL()[1] || TPL()[0] || {}).id || '', code: '510300', stratKey: 'dualMA', params: {} };
+    openSheet(strategyFormHtml(State.stFormDraft));
+  }
+  function editStrategy(id) { openStrategyEditor(id); }
+  function stTypeChanged() { State.stFormDraft = stFormToDraft(State.stFormDraft); openSheet(strategyFormHtml(State.stFormDraft)); }
+  function saveStrategy(input) {
+    var errs = [];
+    if (!input || !String(input.name || '').trim()) errs.push('名称必填');
+    if (input && input.type === 'single') {
+      if (!/^\d{6}$/.test(String(input.code || ''))) errs.push('标的代码需 6 位数字');
+      if (!C.STRATS[input.stratKey]) errs.push('单标的策略无效');
+    }
+    if (input && input.type === 'template' && !tplById(input.templateId)) errs.push('请选择有效模板');
+    if (errs.length) return { ok: false, reason: errs.join('；') };
+    if (input.id) {
+      var s = stratById(input.id); if (!s) return { ok: false, reason: '策略不存在' };
+      C.updateStrategy(s, { name: input.name, code: input.code, templateId: input.templateId, stratKey: input.stratKey, params: input.params, note: input.note }, utcIso());
+      saveStrategies(); appendLog('info', '策略更新', s.name + ' → v' + s.version);
+      return { ok: true, strategy: s };
+    }
+    var ns = C.createStrategy(input, utcIso());
+    if (input.enabled) ns.enabled = true;
+    State.strategies.push(ns); saveStrategies();
+    appendLog('info', '策略创建', ns.name + ' (' + ns.type + ') v1');
+    return { ok: true, strategy: ns };
+  }
+  function saveStrategyForm(id) {
+    var d = stFormToDraft(Object.assign({}, State.stFormDraft || {}, id ? { id: id } : {}));
+    var r = saveStrategy(d);
+    if (!r.ok) { toast('保存失败：' + r.reason); return; }
+    closeSheet();
+    if (State.tab !== 'strategy') { State.tab = 'strategy'; renderTab(); } else renderStrategy();
+    toast((id ? '策略已保存' : '策略已创建') + '（v' + r.strategy.version + '）');
+  }
+  function toggleStrategy(id) {
+    var s = stratById(id); if (!s) return;
+    s.enabled = !s.enabled; s.updatedAtUtc = utcIso();
+    saveStrategies(); appendLog('info', '策略启停', s.name + ' → ' + (s.enabled ? '已启用' : '已停用'));
+    if (State.tab === 'strategy') renderStrategy(); else refreshStatusBar();
+    toast(s.name + ' 已' + (s.enabled ? '启用' : '停用'));
+  }
+  function cloneStrategyUI(id) {
+    var s = stratById(id); if (!s) return;
+    var ns = C.cloneStrategy(s, utcIso());
+    State.strategies.push(ns); saveStrategies();
+    appendLog('info', '策略复制', s.name + ' → ' + ns.name);
+    renderStrategy(); toast('已复制为「' + ns.name + '」');
+  }
+  function delStrategyConfirm(id) {
+    var s = stratById(id); if (!s) return;
+    openSheet('<h2><span>删除策略</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2><div class="note">将删除「' + esc(s.name) + '」及其 ' + (s.versions || []).length + ' 个版本记录（运行记录保留）。</div><div class="row" style="margin-top:12px"><button class="btn block" onclick="App.closeSheet()">取消</button><button class="btn red block" onclick="App.delStrategy(\'' + id + '\')">确认删除</button></div>');
+  }
+  function delStrategy(id) {
+    var s = stratById(id); if (!s) return;
+    State.strategies = State.strategies.filter(function (x) { return x.id !== id; });
+    saveStrategies(); closeSheet(); renderStrategy(); toast('已删除「' + s.name + '」');
+  }
+  function openStrategyVersions(id) {
+    var s = stratById(id); if (!s) return;
+    var h = '<h2><span>' + esc(s.name) + ' 版本历史</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
+    (s.versions || []).slice().reverse().forEach(function (v) {
+      h += '<div class="item" style="padding:8px 2px"><div class="mid"><div class="sm"><b>v' + v.v + '</b> <span class="cd">' + esc(v.atUtc) + '</span> ' + (v.v === s.version ? '<span class="tag gold">当前</span>' : '') + '</div><div class="cd">' + esc(v.note || '') + ' · 参数 ' + esc(JSON.stringify(v.params || {})) + '</div></div>' + (v.v === s.version ? '' : '<button class="btn sm" onclick="App.rollbackStrategyUI(\'' + id + '\',' + v.v + ')">回滚</button>') + '</div>';
+    });
+    h += '<div class="note" style="margin-top:6px">回滚会基于历史版本参数生成一个新版本号，旧版本记录保留。</div>';
+    openSheet(h);
+  }
+  function rollbackStrategyUI(id, v) {
+    var s = stratById(id); if (!s) return;
+    var r = C.rollbackStrategy(s, v, utcIso());
+    if (!r.ok) { toast(r.reason); return; }
+    saveStrategies(); closeSheet(); renderStrategy(); toast('已回滚到 v' + v + '（生成新版本 v' + s.version + '）');
+  }
+  function runStrategy(id) {
+    var s = stratById(id); if (!s) return;
+    if (!s.enabled) { toast('策略已停用，请先启用后再运行'); return; }
+    if (State.stratRunBusy) { toast('策略运行中，请稍候'); return; }
+    State.stratRunBusy = true;
+    var baseLog = { strategyId: s.id, strategyName: s.name, strategyVersion: s.version, params: JSON.parse(JSON.stringify(s.params || {})) };
+    openSheet('<div class="empty"><span class="spinner"></span> 正在运行「' + esc(s.name) + '」v' + s.version + '…</div>');
+    var fail = function (e) {
+      State.stratRunBusy = false;
+      var msg = e && e.message ? e.message : String(e);
+      pushRunLog(Object.assign({}, baseLog, { input: null, output: null, summary: '运行失败：' + msg, error: msg }));
+      openSheet('<h2><span>运行失败</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2><div class="muted">' + esc(msg) + '</div><div class="row" style="margin-top:12px"><button class="btn block" onclick="App.closeSheet()">关闭</button><button class="btn gold block" onclick="App.runStrategy(\'' + id + '\')">重试</button></div>');
+    };
+    var done = function (input, output, summary, html) {
+      State.stratRunBusy = false;
+      pushRunLog(Object.assign({}, baseLog, { input: input, output: output, summary: summary, error: '' }));
+      appendLog('info', '策略运行', s.name + ' v' + s.version + '：' + summary);
+      openSheet('<h2><span>' + esc(s.name) + ' v' + s.version + '</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>' + html + '<div class="note" style="margin-top:8px">本次运行已保存：策略ID ' + esc(s.id) + ' · 版本 v' + s.version + ' · 参数 ' + esc(JSON.stringify(s.params || {})) + ' · ' + esc(nowTime()) + '（UTC ' + esc(utcIso()) + '）</div><div class="row" style="margin-top:10px"><button class="btn block" onclick="App.closeSheet()">关闭</button><button class="btn gold block" onclick="App.runStrategy(\'' + id + '\')">再运行</button></div>');
+    };
+    try {
+      if (s.type === 'template') {
+        var t = tplById(s.templateId); if (!t) throw new Error('模板不存在：' + s.templateId);
+        if (t.readonly) throw new Error('该模板为研究组只读数据，App 内不复算、不出信号');
+        computeTemplateSignals(t).then(function (list) {
+          var out = { count: list.length, list: list.map(function (x) { return { code: x.code, name: x.name, price: x.price, score: x.score, note: x.note }; }) };
+          var h = '<div class="note">按模板规则筛出 <b>' + list.length + '</b> 只</div><div class="list" style="margin-top:6px">' + (list.length ? list.map(function (x, i) { return '<div class="item" style="padding:7px 2px"><div class="rank ' + (i < 3 ? 'top' : '') + '">' + (i + 1) + '</div><div class="mid"><div class="nm">' + esc(x.name) + ' <span class="cd">' + x.code + '</span></div><div class="cd">' + esc(x.note) + '</div></div><div class="rt"><div class="px">' + fmt.num(x.price) + '</div></div></div>'; }).join('') : '<div class="empty">今日没有符合条件的标的（空仓等待）</div>') + '</div>';
+          done({ type: 'template', templateId: t.id, source: (State.dataStatus.source || '未标注'), universe: t.universe || 'hs300' }, out, '筛出 ' + list.length + ' 只', h);
+        }).catch(fail);
+      } else if (s.type === 'single') {
+        if (!C.STRATS[s.stratKey]) throw new Error('未知策略：' + s.stratKey);
+        API.kline(s.code, 3).then(function (bars) {
+          if (bars.length < 60) throw new Error('历史K线不足 60 根（' + bars.length + '）');
+          var out = C.runSingleBacktest(bars, s.stratKey, s.params, { capital: 100000, fund: C.isFundCode(s.code) });
+          var m = out.metrics;
+          var input = { type: 'single', code: s.code, bars: bars.length, range: (m.startDate + ' ~ ' + m.endDate), source: (State.dataStatus.source || '未标注') };
+          var output = { metrics: m, trades: out.trades.slice(-30), blockedDays: out.blockedDays };
+          var h = metricCards(m) + '<canvas id="stRunChart" class="chart" style="margin-top:10px"></canvas><div class="note" style="margin-top:6px">次日开盘成交，含佣金/印花税/滑点，涨跌停/停牌已处理（拦截 ' + out.blockedDays + ' 次）；连续亏损 ' + (m.maxConsecLoss != null ? m.maxConsecLoss + ' 次' : '--') + '。</div>';
+          done(input, output, '总收益 ' + fmt.pct(m.totalReturn, 1) + ' / 年化 ' + fmt.pct(m.cagr, 1) + ' / 回撤 ' + fmt.pct(m.mdd, 1), h);
+          var cv = $('#stRunChart'); if (cv) drawLines(cv, [{ values: bars.map(function (b) { return b.c; }), color: '#8a95a8', width: 1.2 }, { values: out.equity.map(function (e) { return e.v; }), color: '#f0b90b', fill: true }], {});
+        }).catch(fail);
+      } else if (s.type === 'rot') {
+        Promise.all(ETFS.map(function (e) { return API.kline(e.code, 4).then(function (bars) { return { code: e.code, name: e.name, bars: bars }; }).catch(function () { return null; }); })).then(function (list) {
+          list = list.filter(function (x) { return x && x.bars.length > 300; });
+          if (list.length < 2) throw new Error('ETF 行情拉取不足（' + list.length + ' 只）');
+          var out = C.rotationBacktest(list, s.params);
+          var m = out.metrics;
+          var input = { type: 'rot', pool: list.map(function (x) { return x.code; }), bars: list.map(function (x) { return x.bars.length; }), range: m ? (m.startDate + ' ~ ' + m.endDate) : '', source: (State.dataStatus.source || '未标注') };
+          var output = { metrics: m, trades: out.trades.slice(-30), blockedDays: out.blockedDays, open: out.open };
+          var h = metricCards(m) + '<div class="note" style="margin-top:6px">ETF 轮动含佣金/滑点、免印花税；涨跌停/停牌已处理（拦截 ' + out.blockedDays + ' 次）；连续亏损 ' + (m.maxConsecLoss != null ? m.maxConsecLoss + ' 次' : '--') + '。</div>';
+          done(input, output, '总收益 ' + fmt.pct(m.totalReturn, 1) + ' / 年化 ' + fmt.pct(m.cagr, 1) + ' / 回撤 ' + fmt.pct(m.mdd, 1), h);
+        }).catch(fail);
+      } else throw new Error('未知策略类型：' + s.type);
+    } catch (e) { fail(e); }
+  }
+  function openStrategyLogs() {
+    var h = '<h2><span>运行记录</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
+    if (!State.runLogs.length) h += '<div class="empty">暂无运行记录</div>';
+    State.runLogs.slice(0, 50).forEach(function (r) {
+      h += '<div class="item" style="padding:7px 2px"><div class="mid"><div class="sm"><b>' + esc(r.strategyName) + '</b> <span class="tag">v' + r.strategyVersion + '</span> <span class="cd">' + esc(r.atLocal) + ' · ' + esc(r.atUtc) + '</span></div><div class="cd">' + esc(r.strategyId) + ' · 参数 ' + esc(JSON.stringify(r.params || {})) + '</div><div class="cd">' + esc(r.error ? ('失败：' + r.error) : (r.summary || '')) + '</div></div></div>';
+    });
+    openSheet(h);
+  }
+  function openAILog() {
+    var h = '<h2><span>AI 调用记录</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2><div class="note">每次输出记录模型、时间、输入摘要、原始返回与解析结果；缓存命中标记为缓存，不重复请求。</div>';
+    if (!State.aiLog.length) h += '<div class="empty">暂无 AI 调用记录</div>';
+    State.aiLog.slice(0, 30).forEach(function (r) {
+      h += '<div class="item" style="padding:7px 2px"><div class="mid"><div class="sm"><b>' + esc(r.model || '--') + '</b> <span class="tag ' + (r.ok ? '' : 'gold') + '">' + (r.ok ? (r.cached ? '缓存命中' : '成功') : '失败') + '</span> <span class="cd">' + esc(r.atLocal || '') + ' · ' + (r.ms || 0) + 'ms' + (r.attempt ? ' · 第' + r.attempt + '次' : '') + '</span></div><div class="cd">输入：' + esc(JSON.stringify((r.input || []).slice(-1)).slice(0, 120)) + '</div><div class="cd">解析：' + esc(String(r.parsed || r.error || '').slice(0, 120)) + '</div></div></div>';
+    });
+    openSheet(h);
+  }
+
+  /* ---------------- 稳定性采样（默认每 15 分钟，可配置间隔；6 小时实测由用户或下一轮跑满） ---------------- */
+  function stabilitySampleOnce() {
+    var st = State.stability, stats = null;
+    try { if (window.Q && window.Q.stats) stats = JSON.parse(window.Q.stats()); } catch (e) {}
+    var memKB = stats && stats.memKB != null ? stats.memKB : (window.performance && performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1024) : null);
+    var cpuPct = stats && stats.cpuPct != null ? stats.cpuPct : null;
+    var p = State.paper, dup = 0, seen = {};
+    (p && p.orders || []).forEach(function (o) { if (seen[o.id]) dup++; seen[o.id] = 1; });
+    var chk = p ? C.verifyPaperConsistency(p, cfgOf(p)) : { ok: true, diffs: [] };
+    var s = { atUtc: utcIso(), atLocal: nowTime(), memKB: memKB, cpuPct: cpuPct, storageKB: Math.round(JSON.stringify(localStorage).length / 1024), net: State.net.state, dataUpdatedAt: State.dataStatus.updatedAt, errors: State.net.errCount || 0, duplicateOrders: dup, fundDiffs: chk.diffs.length, logs: logStats().entries };
+    st.samples.push(s);
+    if (st.samples.length > 200) st.samples.splice(0, st.samples.length - 200);
+    store.set('stability', st.samples);
+    appendLog('info', '稳定性采样', 'mem=' + (memKB == null ? '--' : memKB + 'KB') + ' cpu=' + (cpuPct == null ? '--' : cpuPct + '%') + ' net=' + State.net.state + ' data=' + (State.dataStatus.updatedAt || '--') + ' err=' + s.errors);
+    refreshStatusBar();
+    return s;
+  }
+  function stabilityStart(intervalMs, silent) {
+    var st = State.stability;
+    if (st.running) { if (!silent) toast('稳定性采样已在进行'); return; }
+    st.intervalMs = Math.max(100, Number(intervalMs) || 15 * 60 * 1000);
+    st.running = true; st.startedAtUtc = utcIso();
+    stabilitySampleOnce();
+    st.timer = setInterval(stabilitySampleOnce, st.intervalMs);
+    appendLog('info', '稳定性', '开始采样，间隔 ' + st.intervalMs + ' ms');
+    refreshStatusBar();
+    if (!silent) toast('已开始稳定性采样（每 ' + Math.round(st.intervalMs / 600) / 100 + ' 分钟一次）');
+  }
+  function stabilityAutoStart() { stabilityStart(15 * 60 * 1000, true); }
+  function stabilityStop() {
+    var st = State.stability; if (!st.running) return;
+    if (st.timer) clearInterval(st.timer);
+    st.timer = null; st.running = false;
+    appendLog('info', '稳定性', '停止采样，共 ' + st.samples.length + ' 条样本');
+    refreshStatusBar();
+    if (State.tab === 'strategy' || State.tab === 'templates') renderTab();
+    toast('已停止稳定性采样');
+  }
+  function stabilitySummary() {
+    var st = State.stability, all = st.samples || [];
+    // 统计按「本次连续运行」口径：只算本次 startedAtUtc 之后的样本（历史样本保留但不混入内存变化/样本数）
+    var s = st.startedAtUtc ? all.filter(function (x) { return x.atUtc && x.atUtc >= st.startedAtUtc; }) : all;
+    if (!s.length) s = all.slice(-1);
+    var first = s[0], last = s[s.length - 1];
+    var crash = (State.errors || []).filter(function (e) { return /未捕获|未处理/.test(e.kind); }).length;
+    var dup = 0, seen = {};
+    (State.paper && State.paper.orders || []).forEach(function (o) { if (seen[o.id]) dup++; seen[o.id] = 1; });
+    var chk = State.paper ? C.verifyPaperConsistency(State.paper, cfgOf(State.paper)) : { ok: true, diffs: [] };
+    var memDelta = (first && last && first.memKB != null && last.memKB != null) ? (last.memKB - first.memKB) : null;
+    return {
+      samples: s.length, totalSamples: all.length, startedAtUtc: st.startedAtUtc, running: st.running, intervalMs: st.intervalMs,
+      crashCount: crash, unhandled: crash, dataIssues: State.dataStatus.totalIssues || 0,
+      duplicateOrders: dup, fundDiffs: chk.diffs.length,
+      memStartKB: first ? first.memKB : null, memEndKB: last ? last.memKB : null, memDeltaKB: memDelta,
+      recoverMs: State.net.recoverMs, lastSample: last || null,
+      elapsedMin: st.startedAtUtc ? ((Date.now() - Date.parse(st.startedAtUtc)) / 60000).toFixed(1) : null
+    };
+  }
+  function openStability() {
+    var sm = stabilitySummary();
+    var h = '<h2><span>稳定性采样</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
+    h += '<div class="note">默认每 15 分钟记录内存、CPU、连接状态、数据更新时间与错误数量；连续 6 小时需保持 App 在前台或后台存活。</div>';
+    h += '<div class="grid3" style="margin-top:8px">';
+    h += '<div class="stat"><div class="k">样本数（本次）</div><div class="v sm">' + sm.samples + (sm.totalSamples > sm.samples ? ' <span class="muted" style="font-weight:400">/ 累计 ' + sm.totalSamples + '</span>' : '') + '</div></div>';
+    h += '<div class="stat"><div class="k">已运行</div><div class="v sm">' + (sm.elapsedMin != null ? sm.elapsedMin + ' 分' : '--') + '</div></div>';
+    h += '<div class="stat"><div class="k">采集间隔</div><div class="v sm">' + Math.round(sm.intervalMs / 600) / 100 + ' 分</div></div>';
+    h += '<div class="stat"><div class="k">崩溃/未处理异常</div><div class="v sm">' + sm.crashCount + '</div></div>';
+    h += '<div class="stat"><div class="k">数据缺失</div><div class="v sm">' + sm.dataIssues + '</div></div>';
+    h += '<div class="stat"><div class="k">重复模拟订单</div><div class="v sm">' + sm.duplicateOrders + '</div></div>';
+    h += '<div class="stat"><div class="k">资金差异</div><div class="v sm">' + sm.fundDiffs + '</div></div>';
+    h += '<div class="stat"><div class="k">内存变化</div><div class="v sm">' + (sm.memDeltaKB != null ? ((sm.memDeltaKB >= 0 ? '+' : '') + sm.memDeltaKB + ' KB') : '--') + '</div></div>';
+    h += '<div class="stat"><div class="k">断线恢复</div><div class="v sm">' + (sm.recoverMs != null ? (sm.recoverMs / 1000).toFixed(1) + ' 秒' : '--') + '</div></div>';
+    h += '</div>';
+    h += '<div class="row" style="margin-top:10px"><button class="btn ' + (sm.running ? 'red' : 'gold') + ' block" onclick="' + (sm.running ? 'App.stabilityStop()' : 'App.stabilityStart()') + '">' + (sm.running ? '停止采样' : '开始采样（15 分钟/次）') + '</button></div>';
+    if (sm.lastSample) h += '<div class="note" style="margin-top:8px">最近样本：' + esc(sm.lastSample.atLocal) + ' · 内存 ' + (sm.lastSample.memKB == null ? '--' : sm.lastSample.memKB + ' KB') + ' · CPU ' + (sm.lastSample.cpuPct == null ? '--' : sm.lastSample.cpuPct + '%') + ' · 连接 ' + esc(sm.lastSample.net) + ' · 数据更新 ' + esc(sm.lastSample.dataUpdatedAt || '--') + ' · 错误 ' + sm.lastSample.errors + '</div>';
+    h += '<div class="note" style="margin-top:4px">提示：网页端无 Java 内存/CPU 桥接时内存取 JS 堆、CPU 显示 --；真机 APK 通过 Q.stats() 读取。</div>';
+    openSheet(h);
+  }
+
+  /* ---------------- 备份与恢复（导出不含 Key；恢复前校验格式 + 模拟资金重放对账） ---------------- */
+  function exportBackup() {
+    var payload = {
+      schema: 'quantself-backup-v1', version: window.Q && Q.version ? Q.version() : 'web', exportedAtUtc: utcIso(),
+      data: { strategies: State.strategies, paper: State.paper, cfg: State.cfg, runlog: State.runLogs, ailog: State.aiLog, stability: State.stability.samples, watch: State.watch, chat: State.chat, pickHist: store.get('pickHist', []), ai: { baseUrl: State.ai.baseUrl, model: State.ai.model, temp: State.ai.temp } }
+    };
+    var txt = JSON.stringify(payload, null, 2);
+    try {
+      var blob = new Blob([txt], { type: 'application/json' });
+      var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+      a.download = 'quantself_backup_' + todayStr() + '.json'; a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 3000);
+    } catch (e) {}
+    State.lastBackupText = txt;
+    appendLog('info', '备份', '导出备份（不含 API Key）');
+    toast('备份已导出（不含 API Key）');
+    return txt;
+  }
+  function restoreBackup(text) {
+    var obj; try { obj = JSON.parse(String(text || '')); } catch (e) { return { ok: false, reason: '备份不是合法 JSON：' + e.message }; }
+    var v = C.validateBackup(obj);
+    if (!v.ok) return { ok: false, reason: '备份校验失败：' + v.errors.join('；') };
+    var d = obj.data || {};
+    if (d.paper) {
+      var chk = C.verifyPaperConsistency(d.paper, Object.assign({}, State.cfg, d.cfg || {}, d.paper.cfg || {}));
+      if (!chk.ok) return { ok: false, reason: '备份内模拟账户对账不一致，拒绝恢复：' + chk.diffs.join('；') };
+    }
+    if (d.strategies) { State.strategies = d.strategies; store.set('strategies', State.strategies); }
+    if (d.cfg) { State.cfg = Object.assign({}, C.DEFAULT_PAPER_CFG, d.cfg); store.set('cfg', State.cfg); }
+    if (d.paper !== undefined) { State.paper = d.paper ? migratePaper(d.paper) : null; savePaper(); }
+    if (d.runlog) { State.runLogs = d.runlog; store.set('runlog', State.runLogs); }
+    if (d.ailog) { State.aiLog = d.ailog; store.set('ailog', State.aiLog); }
+    if (d.stability) { State.stability.samples = d.stability; store.set('stability', d.stability); }
+    if (d.watch) { State.watch = d.watch; store.set('watch', State.watch); }
+    if (d.chat) { State.chat = d.chat; store.set('chat', State.chat); }
+    if (d.pickHist) store.set('pickHist', d.pickHist);
+    if (d.ai) { State.ai.baseUrl = d.ai.baseUrl || State.ai.baseUrl; State.ai.model = d.ai.model || State.ai.model; if (d.ai.temp != null) State.ai.temp = d.ai.temp; store.set('ai', State.ai); }
+    if (State.paper) {
+      var chk2 = C.verifyPaperConsistency(State.paper, cfgOf(State.paper));
+      if (!chk2.ok) { State.paper.halted = true; State.paper.haltReason = '恢复后校验失败：' + chk2.diffs.join('；'); savePaper(); return { ok: false, reason: State.paper.haltReason }; }
+    }
+    var badStrat = (State.strategies || []).filter(function (s) { return !C.validateStrategy(s).ok; });
+    if (badStrat.length) return { ok: false, reason: '恢复后策略校验失败' };
+    appendLog('info', '备份恢复', '恢复 ' + ((d.strategies || []).length) + ' 个策略，对账通过');
+    refreshStatusBar(); renderTab();
+    return { ok: true, summary: { strategies: (State.strategies || []).length, paper: !!State.paper, consistent: State.paper ? C.verifyPaperConsistency(State.paper, cfgOf(State.paper)).ok : true } };
+  }
+  function openBackupRestore() {
+    openSheet('<h2><span>恢复备份</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2><div class="note">粘贴导出的备份 JSON；恢复前会校验格式与模拟账户资金对账，不一致将拒绝恢复。</div><div class="field" style="margin-top:8px"><textarea id="backupText" rows="8" placeholder="在此粘贴备份 JSON"></textarea></div><button class="btn gold block" onclick="App.confirmRestoreBackup()">校验并恢复</button>');
+  }
+  function confirmRestoreBackup() {
+    var txt = ($('#backupText') || {}).value || '';
+    var r = restoreBackup(txt);
+    if (!r.ok) { toast(r.reason); return; }
+    closeSheet(); toast('备份已恢复并通过完整性校验（策略 ' + r.summary.strategies + ' 个）');
+  }
+
   /* ---------------- 设置 ---------------- */
+  function runDiagnostics() {
+    State.testResults = [];
+    openSheet('<h2><span>一键自检</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2><div class="empty"><span class="spinner"></span> 正在检查行情、AI 接口与模拟计算…</div>');
+    var out = State.testResults, done = function () {
+      if (out.length >= 3) {
+        var h = '<h2><span>自检结果</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2><div class="list">';
+        out.forEach(function (r) { h += '<div class="item"><div class="mid"><div class="nm">' + esc(r.name) + ' · ' + (r.ok ? '通过' : '失败/离线') + ' <span class="cd">' + r.ms + ' ms</span></div><div class="cd">' + esc(r.detail) + '</div></div></div>'; });
+        h += '</div><button class="btn gold block" style="margin-top:10px" onclick="App.exportDiagnostics()">导出诊断包（隐藏密钥）</button>';
+        openSheet(h);
+      }
+    }, timed = function (name, fn) {
+      var t0 = Date.now();
+      return Promise.resolve().then(fn).then(function (d) { out.push({ name: name, ok: true, ms: Date.now() - t0, detail: d }); }, function (e) { out.push({ name: name, ok: false, ms: Date.now() - t0, detail: e && e.message ? e.message : String(e) }); }).then(done);
+    };
+    return Promise.all([
+      timed('行情接口', function () {
+        return API.quotes(['510300']).then(function (m) { var q = m['510300']; if (!q || !(q.price > 0)) throw new Error('未取到沪深300ETF行情'); return '来源 东方财富 push2 · 510300 最新价 ' + fmt.num(q.price) + ' · 数据状态 ' + (State.dataStatus.complete ? '完整' : '异常'); });
+      }),
+      timed('AI 接口', function () {
+        return State.ai.apiKey ? callAI([{ role: 'user', content: '只回复两个字：正常' }]).then(function (r) { return '模型 ' + State.ai.model + ' · 返回 ' + String(r).slice(0, 30); }) : Promise.reject(new Error('AI 离线：未配置 Key'));
+      }),
+      timed('模拟计算', function () {
+        var tmp = { initCash: 100000, cash: 100000, positions: [], trades: [], realized: 0, orders: [] };
+        var q = { code: '510300', name: '沪深300ETF', price: 4, prevClose: 3.96, at: Date.now() };
+        var r1 = C.simExecuteOrder(tmp, { id: 'selftest_1', code: '510300', side: 'buy', qty: 100 }, State.cfg, q, { nowMs: Date.now() });
+        if (r1.ok && tmp.positions[0]) tmp.positions[0].avail = 100; // 模拟次日 T+1 解锁
+        var r2 = C.simExecuteOrder(tmp, { id: 'selftest_2', code: '510300', side: 'sell', qty: 100 }, State.cfg, q, { nowMs: Date.now() + 1 });
+        tmp.orders.push({ id: 'selftest_1', status: 'filled', code: '510300', side: 'buy', qty: 100, fill: r1.fill, fee: r1.fee, pnl: null });
+        tmp.orders.push({ id: 'selftest_2', status: 'filled', code: '510300', side: 'sell', qty: 100, fill: r2.fill, fee: r2.fee, pnl: r2.pnl });
+        var chk = C.verifyPaperConsistency(tmp, State.cfg);
+        if (!r1.ok || !r2.ok || !chk.ok) throw new Error('模拟撮合或对账失败：' + (r1.reason || r2.reason || chk.diffs.join('；')));
+        return '买入/卖出撮合与资金重放对账一致 · 滑点 ' + (State.cfg.slippage * 100).toFixed(2) + '%';
+      })
+    ]);
+  }
   function openSettings() {
-    var ai = State.ai;
+    var ai = State.ai, c = State.cfg;
     var h = '<h2><span>设置</span><button class="icon-btn" onclick="App.closeSheet()">✕</button></h2>';
+    h += '<div class="rblock"><div class="rblock-t">模拟交易参数（仅影响新订单，逐笔记录）</div><div class="grid2">';
+    [['slippage', '滑点(0.001=0.1%)'], ['commission', '佣金率'], ['minComm', '最低佣金(元)'], ['stamp', '卖出印花税'], ['maxSingleRatio', '单笔上限(0.5=50%)'], ['maxPositionRatio', '最大仓位(1=100%)'], ['maxTradesPerMin', '每分钟订单上限']].forEach(function (f) {
+      h += '<div class="field" style="margin:0"><label>' + f[1] + '</label><input id="cfg_' + f[0] + '" type="number" step="any" value="' + c[f[0]] + '"></div>';
+    });
+    h += '</div><button class="btn sm gold" style="margin-top:8px" onclick="App.saveCfg()">保存模拟参数</button></div>';
     h += '<div class="field"><label>AI 接口地址（OpenAI 兼容）</label><input id="aiBase" value="' + esc(ai.baseUrl) + '"></div>';
     h += '<div class="field"><label>模型名</label><input id="aiModel" value="' + esc(ai.model) + '"></div>';
     h += '<div class="field"><label>API Key（只存在本机）</label><input id="aiKey" type="password" value="' + esc(ai.apiKey) + '"></div>';
     h += '<button class="btn gold block" onclick="App.saveAI();App.closeSheet()">保存</button><button class="btn block" style="margin-top:8px" onclick="App.saveAI();App.testAI()">保存并测试连接</button>';
-    h += '<div class="note" style="margin-top:12px">行情：东方财富公开接口（push2 / push2his），仅只读行情，不含任何交易委托。<br>回测与模拟盘全部在本机计算，数据保存在手机本地，不上传。<br>版本 ' + (window.Q && Q.version ? Q.version() : 'web') + '<br>仅供个人量化研究与模拟训练，不构成投资建议。</div>';
+    h += '<div class="row" style="margin-top:8px"><button class="btn sm blue" style="flex:1" onclick="App.runDiagnostics()">一键自检（行情/AI/模拟）</button><button class="btn sm" style="flex:1" onclick="App.exportDiagnostics()">导出诊断包</button></div>';
+    h += '<div class="row" style="margin-top:8px;flex-wrap:wrap"><button class="btn sm" onclick="App.openStability()">稳定性采样</button><button class="btn sm" onclick="App.exportBackup()">导出备份</button><button class="btn sm" onclick="App.openBackupRestore()">恢复备份</button><button class="btn sm" onclick="App.openAILog()">AI 调用记录</button><button class="btn sm" onclick="App.openStrategyLogs()">策略运行记录</button></div>';
+    h += '<div class="note" style="margin-top:12px">支持范围：沪深 A 股与 7 只 ETF、6 大指数；日K/周K/月K（前复权，近 2/5/全部年）；模板回测 2016-01-04 ~ 2026-12-15 静态历史数据 + 近 3~4 年日K动态回测；仅模拟盘，不接入实盘。<br>不支持（已隐藏）：分时/分钟线、自动交易、后台定时、云同步、iOS、实盘委托。<br>行情来源：东方财富公开接口（push2 / push2his），仅只读；失败可回退新浪快照。回测与模拟盘全部在本机计算，数据保存在手机本地，不上传。<br>时区：界面显示本地时间，订单与错误日志同时记录 UTC 标准时间。<br>版本 ' + (window.Q && Q.version ? Q.version() : 'web') + '<br>仅供个人量化研究与模拟训练，不构成投资建议。</div>';
     openSheet(h);
+  }
+  function saveCfg() {
+    var c = State.cfg;
+    [['slippage', 0, 0.05], ['commission', 0, 0.01], ['minComm', 0, 100], ['stamp', 0, 0.01], ['maxSingleRatio', 0.05, 1], ['maxPositionRatio', 0.05, 1], ['maxTradesPerMin', 1, 120]].forEach(function (f) {
+      var el = $('#cfg_' + f[0]); if (el) { var v = Number(el.value); if (isFinite(v)) c[f[0]] = Math.max(f[1], Math.min(f[2], v)); }
+    });
+    store.set('cfg', c); toast('模拟参数已保存，后续订单生效');
+    // 同步到现有模拟账户（保留账户本金 initCash 不被设置页默认值覆盖），保证后续订单与对账都用新参数
+    var p = State.paper;
+    if (p) {
+      p.cfg = Object.assign({}, C.DEFAULT_PAPER_CFG, p.cfg || {}, c, { initCash: p.cfg && p.cfg.initCash != null ? p.cfg.initCash : p.initCash });
+      savePaper();
+      if (State.tab === 'paper') renderPaper();
+    }
   }
 
   /* ---------------- 路由 ---------------- */
-  var TITLES = { templates: '模板', home: '行情', pick: '选股', strat: '策略回测', paper: '模拟盘', ai: 'AI 助手' };
+  var TITLES = { templates: '模板', home: '行情', pick: '选股', strat: '策略回测', paper: '模拟盘', strategy: '策略', ai: 'AI 助手' };
   function renderTab() {
     var t = State.tab;
     Array.prototype.forEach.call(document.querySelectorAll('#tabbar button'), function (b) { b.classList.toggle('on', b.getAttribute('data-tab') === t); });
-    $('#pageTitle').textContent = TITLES[t];
+    $('#pageTitle').textContent = TITLES[t] || '';
     window.scrollTo(0, 0);
     if (t === 'templates') renderTemplates();
     else if (t === 'home') { renderHome(); loadHome(); }
     else if (t === 'pick') renderPick();
     else if (t === 'strat') renderStrat();
-    else if (t === 'paper') { loadPaper(); renderPaper(); if (State.paper) refreshPaper(false); }
+    else if (t === 'paper') { loadPaper(); checkPaperOnLoad(); renderPaper(); if (State.paper) refreshPaper(false); }
+    else if (t === 'strategy') renderStrategy();
     else if (t === 'ai') renderAI();
   }
   function tab(t) { if (State.tab === t) return; State.tab = t; renderTab(); }
@@ -1285,6 +2287,7 @@
     else if (State.tab === 'pick') runPick();
     else if (State.tab === 'strat') { if (State.strat.mode === 'single') runSingle(); else runRot(); }
     else if (State.tab === 'paper') refreshPaper(true);
+    else if (State.tab === 'strategy') { seedStrategies(); renderStrategy(); toast('已刷新策略列表'); }
     else if (State.tab === 'ai') { renderAI(); toast('已刷新最新数据快照'); }
   }
   function onResume() {
@@ -1317,14 +2320,23 @@
   }
   function init() {
     window.__state = State;
-    State.paper = loadPaper();
+    State.paper = migratePaper(loadPaper());
+    checkPaperOnLoad();
     State.pf = { loading: false, run: null };
     State.sel.hist = store.get('pickHist', []);
+    // 清理旧版本多源回退/候选池缺数据留下的「数据解析」噪音（v2.1.2 起失败源静默，不再写入）
+    if (State.errors && State.errors.length) {
+      var keptErrs = State.errors.filter(function (e) { return !(e && e.kind === '数据解析' && /^(无K线字段|空响应|空数据|K线为空)$/.test(e.msg || '')); });
+      if (keptErrs.length !== State.errors.length) { State.errors = keptErrs; store.set('errors', State.errors); }
+    }
+    seedStrategies();
     // 构建时注入的自用中转配置（仅自用 APK 有；源码仓库/公开 Release 不含密钥）
     var bi = window.__QUANT_BUILTIN_AI__;
     if (!State.ai.apiKey && bi && bi.apiKey) {
       State.ai.baseUrl = bi.baseUrl; State.ai.model = bi.model; State.ai.apiKey = bi.apiKey; State.ai.session = bi.session || newAiSession(); State.ai.builtin = true;
     }
+    // 真机 APK：启动即自动开始 6 小时稳定性采样（15 分钟/次），无需手动开启
+    if (window.Q && window.Q.stats) stabilityAutoStart();
     renderTab();
     $('#btnRefresh').onclick = refresh;
     $('#btnSettings').onclick = openSettings;
@@ -1348,6 +2360,12 @@
     openTemplate: openTemplate, openTemplateSignals: openTemplateSignals, closeTsig: closeTsig, reloadTsig: reloadTsig, paperBuyBasket: paperBuyBasket,
     stratMode: function (m) { State.strat.mode = m; renderStrat(); }, syncStratCode: syncStratCode, stratChanged: stratChanged, runSingle: runSingle, runRot: runRot, aiStrat: aiStrat, aiRot: aiRot,
     paperInit: paperInit, paperConfirmReset: paperConfirmReset, paperReset: paperReset, refreshPaper: refreshPaper, openTrade: openTrade, lookupTrade: lookupTrade, relookupTrade: relookupTrade, tradeQtyInput: tradeQtyInput, tradeQuick: tradeQuick, confirmTrade: confirmTrade,
+    paperExecute: paperExecute, haltPaper: haltPaper, resumePaper: resumePaper, exportDiagnostics: exportDiagnostics, runDiagnostics: runDiagnostics, saveCfg: saveCfg,
+    dataApi: { quotes: API.quotes, kline: API.kline, indices: API.indices, snapshot: API.snapshot },
+    deferTrade: deferTrade, cancelOrder: cancelOrder, fillPendingOrder: fillPendingOrder,
+    seedStrategies: seedStrategies, openStrategyEditor: openStrategyEditor, editStrategy: editStrategy, stTypeChanged: stTypeChanged, saveStrategy: saveStrategy, saveStrategyForm: saveStrategyForm, toggleStrategy: toggleStrategy, cloneStrategyUI: cloneStrategyUI, delStrategyConfirm: delStrategyConfirm, delStrategy: delStrategy, openStrategyVersions: openStrategyVersions, rollbackStrategyUI: rollbackStrategyUI, runStrategy: runStrategy, openStrategyLogs: openStrategyLogs, openAILog: openAILog,
+    stabilitySampleOnce: stabilitySampleOnce, stabilityStart: stabilityStart, stabilityStop: stabilityStop, stabilitySummary: stabilitySummary, openStability: openStability,
+    exportBackup: exportBackup, restoreBackup: restoreBackup, openBackupRestore: openBackupRestore, confirmRestoreBackup: confirmRestoreBackup,
     saveAI: saveAI, testAI: testAI, clearChat: clearChat, aiApi: { endpoint: aiEndpoint, headers: aiHeaders, call: callAI }, aiSend: function () { var el = $('#aiInput'); var v = el ? el.value : ''; if (el) el.value = ''; sendAI(v); }, aiAsk: aiAsk,
     aiInput: function (el) { el.style.height = 'auto'; el.style.height = Math.min(120, el.scrollHeight) + 'px'; }
   };

@@ -32,8 +32,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 public class MainActivity extends Activity {
-    private static final String VERSION = "2.0.0";
+    private static final String VERSION = "2.1.6";
     private WebView web;
+    private long lastCpuTicks = -1;
+    private long lastCpuAtMs = -1;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -78,12 +80,18 @@ public class MainActivity extends Activity {
     private class Bridge {
         @JavascriptInterface
         public String httpGet(String url) {
-            return request("GET", url, null, null);
+            return request("GET", url, null, null, 0);
         }
 
         @JavascriptInterface
         public String httpPost(String url, String headersJson, String body) {
-            return request("POST", url, headersJson, body);
+            return request("POST", url, headersJson, body, 0);
+        }
+
+        /** 带超时的 POST：连接超时不超过 timeoutMs，读取超时 = timeoutMs（AI 调用超时由 Java 侧强制） */
+        @JavascriptInterface
+        public String httpPostTimeout(String url, String headersJson, String body, int timeoutMs) {
+            return request("POST", url, headersJson, body, timeoutMs);
         }
 
         /** 并发批量 GET：urlsJson 为 URL 数组，返回与之一一对应的响应数组（失败为 null）。用于全市场分页拉取。 */
@@ -99,7 +107,7 @@ public class MainActivity extends Activity {
                     final int idx = i;
                     final String url = arr.getString(i);
                     fs.add(pool.submit(() -> {
-                        String r = request("GET", url, null, null);
+                        String r = request("GET", url, null, null, 0);
                         out[idx] = (r != null && r.startsWith("{\"__err\"")) ? null : r;
                     }));
                 }
@@ -203,16 +211,55 @@ public class MainActivity extends Activity {
         public String version() {
             return VERSION;
         }
+
+        /** 稳定性采样：返回本进程内存（KB）与两次调用区间 CPU 占用（%，首次调用不含 cpuPct） */
+        @JavascriptInterface
+        public String stats() {
+            long memKB = 0;
+            try {
+                Runtime rt = Runtime.getRuntime();
+                memKB = (rt.totalMemory() - rt.freeMemory()) / 1024;
+            } catch (Exception ignore) { }
+            double cpuPct = -1;
+            try {
+                BufferedReader br = new BufferedReader(new java.io.FileReader("/proc/self/stat"));
+                String line = br.readLine();
+                br.close();
+                if (line != null) {
+                    int rp = line.lastIndexOf(')');
+                    String[] parts = line.substring(rp + 2).trim().split("\\s+");
+                    // 字段 3 为 state，则 utime(字段14)=parts[11]，stime(字段15)=parts[12]；单位为 USER_HZ(通常 100)
+                    long ticks = Long.parseLong(parts[11]) + Long.parseLong(parts[12]);
+                    long nowMs = android.os.SystemClock.elapsedRealtime();
+                    if (lastCpuTicks >= 0 && nowMs > lastCpuAtMs) {
+                        long dt = nowMs - lastCpuAtMs;
+                        long dTicks = ticks - lastCpuTicks;
+                        double cpuMs = dTicks * 10.0;
+                        cpuPct = Math.max(0, Math.min(100, cpuMs * 100.0 / dt));
+                    }
+                    lastCpuTicks = ticks;
+                    lastCpuAtMs = nowMs;
+                }
+            } catch (Exception ignore) { }
+            try {
+                JSONObject o = new JSONObject();
+                o.put("memKB", memKB);
+                if (cpuPct >= 0) o.put("cpuPct", Math.round(cpuPct * 10) / 10.0);
+                return o.toString();
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
     }
 
-    private String request(String method, String url, String headersJson, String body) {
+    private String request(String method, String url, String headersJson, String body, int timeoutMs) {
         HttpURLConnection c = null;
         try {
             URL u = new URL(url);
             c = (HttpURLConnection) u.openConnection();
             c.setRequestMethod(method);
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(40000);
+            c.setConnectTimeout(timeoutMs > 0 ? Math.min(15000, timeoutMs) : 15000);
+            c.setReadTimeout(timeoutMs > 0 ? timeoutMs : 40000);
             c.setInstanceFollowRedirects(true);
             c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
             c.setRequestProperty("Accept", "*/*");

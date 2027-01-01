@@ -64,47 +64,50 @@
     return mdd;
   }
 
-  /* ============ 回测（单标的，次日开盘成交，无未来函数） ============ */
-  // bars: [{d,o,c,h,l,v}]  wantLong[i]: 第 i 日收盘后是否想持仓（true=持有）
+  /* ============ 回测（单标的，信号后 delay 日开盘成交，无未来函数） ============ */
+  // bars: [{d,o,c,h,l,v}]  wantLong[i]: 第 i 日收盘后是否想持有
+  // opts: delay 成交延迟(默认次日=1)、positionRatio 仓位比例(默认1)、其余费用/滑点/涨跌停与模拟盘共用 matchFill
   function backtest(bars, wantLong, opts) {
-    const o = Object.assign({ capital: 100000, commission: 0.00025, minComm: 5, stamp: 0.0005, slippage: 0.001, lot: 100, fund: false, priceLimit: 0.095 }, opts || {});
+    const o = Object.assign({ capital: 100000, commission: 0.00025, minComm: 5, stamp: 0.0005, slippage: 0.001, lot: 100, fund: false, priceLimit: 0.095, delay: 1, positionRatio: 1 }, opts || {});
+    const delay = Math.max(1, Math.round(o.delay || 1)), ratio = Math.max(0.01, Math.min(1, o.positionRatio == null ? 1 : o.positionRatio));
     let cash = o.capital, shares = 0, entry = null;
     const trades = [], equity = [];
     let blockedDays = 0;
     for (let i = 0; i < bars.length; i++) {
       const b = bars[i];
-      if (i > 0 && wantLong[i - 1] !== undefined && wantLong[i - 1] !== null) {
-        const want = !!wantLong[i - 1];
+      const di = i - delay;
+      if (di >= 0 && wantLong[di] !== undefined && wantLong[di] !== null) {
+        const want = !!wantLong[di];
         const px = b.o > 0 ? b.o : b.c;
-        const prev = bars[i - 1].c;
+        const prev = bars[i - 1] ? bars[i - 1].c : 0;
         const suspended = !(b.v > 0) || !(b.c > 0);
-        const limitUp = prev > 0 && px >= prev * (1 + o.priceLimit);
-        const limitDown = prev > 0 && px <= prev * (1 - o.priceLimit);
         if (suspended) { /* 停牌日不成交 */ }
-        else if (want && shares === 0 && limitUp) { blockedDays++; /* 开盘涨停买不进，次日再试 */ }
-        else if (!want && shares > 0 && limitDown) { blockedDays++; /* 开盘跌停卖不出，次日再试 */ }
-        else if (want && shares === 0 && px > 0) {
-          const fill = px * (1 + o.slippage);
-          let qty = Math.floor(cash / (fill * (1 + o.commission)) / o.lot) * o.lot;
-          let fee = Math.max(o.minComm, qty * fill * o.commission);
-          while (qty > 0 && qty * fill + fee > cash) { qty -= o.lot; fee = Math.max(o.minComm, qty * fill * o.commission); }
-          if (qty > 0) {
-            cash -= qty * fill + fee; shares = qty; entry = { price: fill, fee: fee, d: b.d, i: i };
-            trades.push({ d: b.d, side: '买', price: fill, qty: qty, amt: qty * fill, fee: fee, pnl: null });
+        else if (want && shares === 0) {
+          const chk = matchFill('buy', 0, px, prev, null, o, !!o.fund, o.priceLimit);
+          if (!chk.ok) blockedDays++; // 涨停买不进，次日再试
+          else {
+            let qty = Math.floor((cash * ratio) / (chk.fill * (1 + o.commission)) / o.lot) * o.lot;
+            let m = matchFill('buy', qty, px, prev, null, o, !!o.fund, o.priceLimit);
+            while (qty > 0 && m.amt + m.fee > cash) { qty -= o.lot; m = matchFill('buy', qty, px, prev, null, o, !!o.fund, o.priceLimit); }
+            if (qty > 0) {
+              cash -= m.amt + m.fee; shares = qty; entry = { price: m.fill, fee: m.fee, d: b.d, i: i };
+              trades.push({ d: b.d, side: '买', price: m.fill, qty: qty, amt: m.amt, fee: m.fee, pnl: null });
+            }
           }
-        } else if (!want && shares > 0 && px > 0) {
-          const fill = px * (1 - o.slippage);
-          const amt = shares * fill;
-          const fee = Math.max(o.minComm, amt * o.commission) + (o.fund ? 0 : amt * o.stamp);
-          cash += amt - fee;
-          const pnl = (fill - entry.price) * shares - fee - entry.fee;
-          trades.push({ d: b.d, side: '卖', price: fill, qty: shares, amt: amt, fee: fee, pnl: pnl, pnlPct: pnl / (entry.price * shares), holdDays: i - entry.i });
-          shares = 0; entry = null;
+        } else if (!want && shares > 0) {
+          const m = matchFill('sell', shares, px, prev, null, o, !!o.fund, o.priceLimit);
+          if (!m.ok) blockedDays++; // 跌停卖不出，次日再试
+          else {
+            cash += m.amt - m.fee;
+            const pnl = (m.fill - entry.price) * shares - m.fee - entry.fee;
+            trades.push({ d: b.d, side: '卖', price: m.fill, qty: shares, amt: m.amt, fee: m.fee, pnl: pnl, pnlPct: pnl / (entry.price * shares), holdDays: i - entry.i });
+            shares = 0; entry = null;
+          }
         }
       }
       equity.push({ d: b.d, v: cash + shares * b.c });
     }
-    return { equity: equity, trades: trades, openShares: shares, openEntry: entry, blockedDays: blockedDays };
+    return { equity: equity, trades: trades, openShares: shares, openEntry: entry, blockedDays: blockedDays, delay: delay, positionRatio: ratio };
   }
 
   function computeMetrics(equity, trades, bench) {
@@ -128,6 +131,7 @@
     return {
       totalReturn: v1 / v0 - 1, cagr: cagr, mdd: mdd, sharpe: sharpe, vol: sd * Math.sqrt(244),
       trades: sells.length, winRate: sells.length ? wins.length / sells.length : 0, profitFactor: pf,
+      maxConsecLoss: (function () { var cur = 0, mx = 0; sells.forEach(function (t) { if (t.pnl < 0) { cur++; if (cur > mx) mx = cur; } else cur = 0; }); return mx; })(),
       avgHoldDays: sells.length ? sells.reduce((a, t) => a + t.holdDays, 0) / sells.length : 0,
       benchReturn: benchRet, finalValue: v1, startDate: equity[0].d, endDate: equity[n - 1].d, days: n
     };
@@ -228,7 +232,7 @@
           if (target[k] === undefined) {
             const pc = closes[k][i - 1];
             if (pc != null && o <= pc * (1 - c.priceLimit)) { blocked = true; blockedDays++; continue; }
-            const fill = o * (1 - c.slippage), amt = hold[k] * fill, fee = Math.max(c.minComm, amt * c.commission);
+            const fill = o * (1 - c.slippage), amt = hold[k] * fill, fee = feeOf(amt, 'sell', c, true);
             cash += amt - fee; sellTrade(k, i, hold[k], fill, fee);
           }
         }
@@ -242,8 +246,8 @@
             if (pc != null && o >= pc * (1 + c.priceLimit)) { blocked = true; blockedDays++; continue; }
             const fill = o * (1 + c.slippage);
             let qty = Math.floor((want - cur) / fill / 100) * 100;
-            let fee = Math.max(c.minComm, qty * fill * c.commission);
-            while (qty > 0 && qty * fill + fee > cash) { qty -= 100; fee = Math.max(c.minComm, qty * fill * c.commission); }
+            let fee = feeOf(qty * fill, 'buy', c, true);
+            while (qty > 0 && qty * fill + fee > cash) { qty -= 100; fee = feeOf(qty * fill, 'buy', c, true); }
             if (qty > 0) {
               const prevQty = hold[k] || 0; const newQty = prevQty + qty;
               cost[k] = prevQty > 0 ? (cost[k] * prevQty + qty * fill + fee) / newQty : fill + fee / qty;
@@ -254,7 +258,7 @@
             if (pc != null && o <= pc * (1 - c.priceLimit)) { blocked = true; blockedDays++; continue; }
             const fill = o * (1 - c.slippage);
             let qty = Math.min(hold[k], Math.floor((cur - want) / fill / 100) * 100);
-            if (qty > 0) { const amt = qty * fill, fee = Math.max(c.minComm, amt * c.commission); cash += amt - fee; sellTrade(k, i, qty, fill, fee); }
+            if (qty > 0) { const amt = qty * fill, fee = feeOf(amt, 'sell', c, true); cash += amt - fee; sellTrade(k, i, qty, fill, fee); }
           }
         }
         if (!blocked) target = null;
@@ -369,13 +373,294 @@
     return { preset: preset, presetName: P.name + (hasMom ? '' : (preset === 'value' ? '' : '（备用源·近似）')), poolSize: pool.length, list: out.slice(0, topN || 30), source: hasMom ? 'eastmoney' : 'sina', note: note };
   }
 
-  /* ============ 模拟盘费用 ============ */
-  function buyFee(amt) { return Math.max(5, amt * 0.00025); }
-  function sellFee(amt) { return Math.max(5, amt * 0.00025) + amt * 0.0005; }
+  /* ============ 模拟盘 / 数据质量核心（回测与模拟共用费用、滑点、涨跌停口径） ============ */
+  var DEFAULT_PAPER_CFG = {
+    initCash: 100000, commission: 0.00025, minComm: 5, stamp: 0.0005,
+    slippage: 0.001, lot: 100, priceLimitMain: 0.095, priceLimitStar: 0.195,
+    maxSingleRatio: 0.5, maxPositionRatio: 1, maxTradesPerMin: 20,
+    tPlus1: true, quoteMaxAgeMs: 15 * 60 * 1000
+  };
+  function isFundCode(code) { return /^(5|1[5-8])/.test(String(code || '')); }
+  function priceLimitOf(code, cfg) {
+    var c = cfg || DEFAULT_PAPER_CFG;
+    return /^(300|301|688|689)/.test(String(code || '')) ? c.priceLimitStar : c.priceLimitMain;
+  }
+  function feeOf(amt, side, cfg, isFund) {
+    var c = cfg || DEFAULT_PAPER_CFG;
+    var comm = Math.max(c.minComm, Math.max(0, amt) * c.commission);
+    var stamp = (side === 'sell' && !isFund) ? Math.max(0, amt) * c.stamp : 0;
+    return comm + stamp;
+  }
+  function buyFee(amt) { return feeOf(amt, 'buy', DEFAULT_PAPER_CFG, false); }
+  function sellFee(amt) { return feeOf(amt, 'sell', DEFAULT_PAPER_CFG, false); }
+  function fillPrice(price, side, cfg) {
+    var s = (cfg || DEFAULT_PAPER_CFG).slippage || 0;
+    return side === 'buy' ? price * (1 + s) : price * (1 - s);
+  }
+  // 回测与模拟盘共用的成交撮合核心：涨跌停裁决 + 滑点成交价 + 费用
+  function matchFill(side, qty, price, prevClose, code, cfg, isFund, limitOverride) {
+    var c = Object.assign({}, DEFAULT_PAPER_CFG, cfg || {});
+    if (!(price > 0)) return { ok: false, reason: '价格无效' };
+    var lim = limitOverride != null ? limitOverride : priceLimitOf(code, c);
+    if (prevClose > 0 && lim > 0) {
+      if (side === 'buy' && price >= prevClose * (1 + lim)) return { ok: false, reason: '涨停拦截' };
+      if (side === 'sell' && price <= prevClose * (1 - lim)) return { ok: false, reason: '跌停拦截' };
+    }
+    var fill = fillPrice(price, side, c), amt = qty * fill, fee = feeOf(amt, side, c, !!isFund);
+    return { ok: true, fill: fill, amt: amt, fee: fee };
+  }
+  function validateBars(bars, opts) {
+    var o = Object.assign({ now: new Date().toISOString().slice(0, 10) }, opts || {});
+    var issues = [], clean = [], seen = {}, last = null;
+    (bars || []).forEach(function (b, i) {
+      var d = b && b.d;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(d))) { issues.push({ type: 'bad_date', index: i, d: d, msg: '非法日期' }); return; }
+      if (d > o.now) { issues.push({ type: 'future_date', index: i, d: d, msg: '未来日期' }); return; }
+      if (seen[d]) { issues.push({ type: 'duplicate', index: i, d: d, msg: '重复日期' }); return; }
+      if (last && d < last) { issues.push({ type: 'out_of_order', index: i, d: d, msg: '时间顺序错误' }); return; }
+      var vals = [b.o, b.c, b.h, b.l, b.v, b.amt];
+      if (vals.some(function (v) { return v == null || !isFinite(v); })) { issues.push({ type: 'missing_value', index: i, d: d, msg: '缺失价格/成交额' }); return; }
+      if (!(b.o > 0 && b.c > 0 && b.h > 0 && b.l > 0)) { issues.push({ type: 'bad_price', index: i, d: d, msg: '非正价格' }); return; }
+      if (b.h < Math.max(b.o, b.c) - 1e-6 || b.l > Math.min(b.o, b.c) + 1e-6) { issues.push({ type: 'bad_ohlc', index: i, d: d, msg: '最高/最低价与开收盘矛盾' }); return; }
+      if (b.v < 0 || b.amt < 0) { issues.push({ type: 'bad_volume', index: i, d: d, msg: '成交量/额为负' }); return; }
+      seen[d] = 1; last = d; clean.push(b);
+    });
+    var staleDays = clean.length ? Math.round((Date.parse(o.now + 'T00:00:00Z') - Date.parse(clean[clean.length - 1].d + 'T00:00:00Z')) / 86400000) : null;
+    return { bars: clean, issues: issues, total: (bars || []).length, staleDays: staleDays, ok: issues.length === 0 && clean.length > 0 };
+  }
+  function validateQuote(q, opts) {
+    var o = Object.assign({ now: Date.now(), maxAgeMs: DEFAULT_PAPER_CFG.quoteMaxAgeMs }, opts || {});
+    if (!q || typeof q !== 'object') return { ok: false, reasons: ['无行情'] };
+    var r = [];
+    if (!(q.price > 0)) r.push('最新价无效');
+    if (q.prevClose != null && !(q.prevClose > 0)) r.push('昨收价无效');
+    if (q.price > 0 && q.prevClose > 0) {
+      var lim = priceLimitOf(q.code) + 0.05;
+      if (Math.abs(q.price / q.prevClose - 1) > lim) r.push('涨跌幅异常');
+    }
+    if (q.v != null && q.v <= 0) r.push('停牌无成交');
+    if (q.at != null && isFinite(q.at) && o.now - q.at > o.maxAgeMs) r.push('行情已过期');
+    return { ok: r.length === 0, reasons: r };
+  }
+  // 统一模拟撮合：行情/资金/持仓/单笔/仓位/频率/涨跌停全部在此校验
+  function simExecuteOrder(paper, order, cfg, quote, ctx) {
+    var c = Object.assign({}, DEFAULT_PAPER_CFG, cfg || {}), t = ctx || {};
+    var reject = function (reason) { return { ok: false, status: 'rejected', reason: reason }; };
+    if (!paper || !order) return reject('账户或订单无效');
+    if (paper.halted) return reject('模拟策略已停止：' + (paper.haltReason || '资金或数据异常'));
+    if ((paper.orders || []).some(function (x) { return x !== order && x.id === order.id; })) return reject('重复订单，已忽略');
+    var qty = Math.floor((Number(order.qty) || 0) / c.lot) * c.lot;
+    if (qty < c.lot) return reject('数量必须是 ' + c.lot + ' 股整数倍');
+    var vq = validateQuote(quote, { now: t.nowMs || Date.now(), maxAgeMs: c.quoteMaxAgeMs });
+    if (!vq.ok) return reject('行情无效：' + vq.reasons.join('、'));
+    var code = order.code, side = order.side, fund = isFundCode(code);
+    var px = quote.price, prev = quote.prevClose;
+    if (side !== 'buy' && side !== 'sell') return reject('买卖方向无效');
+    var mf = matchFill(side, qty, px, prev, code, c, fund);
+    if (!mf.ok) return reject(mf.reason === '涨停拦截' ? '当前涨停，模拟买入被拦截' : (mf.reason === '跌停拦截' ? '跌停，模拟卖出被拦截' : mf.reason));
+    var recent = (paper.orders || []).filter(function (x) { return (t.nowMs || Date.now()) - (x.atMs || 0) < 60000; }).length;
+    if (recent >= c.maxTradesPerMin) return reject('触发交易频率上限（每分钟 ' + c.maxTradesPerMin + ' 笔）');
+    var fill = mf.fill, amt = mf.amt, fee = mf.fee;
+    var positions = paper.positions || [], pos = positions.filter(function (x) { return x.code === code; })[0];
+    var mv = positions.reduce(function (a, p) { return a + p.qty * (p.last || p.cost); }, 0);
+    var equity = paper.cash + mv;
+    if (side === 'buy') {
+      if (amt + fee > paper.cash + 1e-6) return reject('模拟资金不足');
+      if (c.maxSingleRatio < 1 && amt > equity * c.maxSingleRatio + 1e-6) return reject('超过单笔金额上限（' + Math.round(c.maxSingleRatio * 100) + '%）');
+      if (c.maxPositionRatio < 1) {
+        var postPos = (pos ? pos.qty * (pos.last || pos.cost) : 0) + amt;
+        if (postPos / Math.max(equity, 1) > c.maxPositionRatio + 1e-6) return reject('超过最大仓位限制（' + Math.round(c.maxPositionRatio * 100) + '%）');
+      }
+      paper.cash -= amt + fee;
+      if (pos) { var nq = pos.qty + qty; pos.cost = (pos.cost * pos.qty + amt + fee) / nq; pos.qty = nq; pos.last = px; }
+      else positions.push({ code: code, name: quote.name || order.name || code, qty: qty, cost: (amt + fee) / qty, avail: 0, availDate: t.todayStr || '', last: px, prevClose: prev });
+      paper.positions = positions;
+      return { ok: true, status: 'filled', fill: fill, amt: amt, fee: fee, pnl: null, cashAfter: paper.cash };
+    }
+    if (!pos) return reject('没有持仓');
+    if (qty > pos.avail) return reject('可卖数量不足（' + pos.avail + ' 股，T+1）');
+    var pnl = (fill - pos.cost) * qty - fee;
+    paper.cash += amt - fee;
+    pos.qty -= qty; pos.avail -= qty;
+    paper.realized = (paper.realized || 0) + pnl;
+    if (pos.qty <= 0) paper.positions = positions.filter(function (x) { return x !== pos; });
+    return { ok: true, status: 'filled', fill: fill, amt: amt, fee: fee, pnl: pnl, cashAfter: paper.cash };
+  }
+  // 从订单账本重放资金与持仓，返回与当前账户的差异；任何差异都必须停策略
+  function verifyPaperConsistency(paper, cfg) {
+    var c = Object.assign({}, DEFAULT_PAPER_CFG, cfg || {}), diffs = [];
+    if (!paper) return { ok: false, diffs: ['账户不存在'] };
+    var orders = (paper.orders || []).filter(function (o) { return o.status === 'filled'; });
+    if (!paper.orders && paper.trades && paper.trades.length) {
+      diffs.push('缺少订单账本（仅存在旧成交记录，无法重放校验）');
+    }
+    var cash = paper.initCash, pos = {}, realized = 0;
+    orders.forEach(function (o) {
+      var p = pos[o.code] || (pos[o.code] = { code: o.code, qty: 0, cost: 0 });
+      if (o.side === 'buy') {
+        cash -= o.qty * o.fill + o.fee;
+        var nq = p.qty + o.qty;
+        p.cost = nq > 0 ? (p.cost * p.qty + o.qty * o.fill + o.fee) / nq : 0;
+        p.qty = nq;
+      } else if (o.side === 'sell') {
+        cash += o.qty * o.fill - o.fee;
+        p.qty -= o.qty;
+        realized += o.pnl || 0;
+      }
+    });
+    if (Math.abs(cash - paper.cash) > 0.01) diffs.push('现金差异：账户 ' + fmt2(paper.cash) + ' / 重放 ' + fmt2(cash));
+    if (Math.abs(realized - (paper.realized || 0)) > 0.01) diffs.push('已实现盈亏差异：账户 ' + fmt2(paper.realized || 0) + ' / 重放 ' + fmt2(realized));
+    var live = {}, dup = {};
+    (paper.positions || []).forEach(function (x) {
+      if (dup[x.code]) diffs.push('重复持仓记录：' + x.code);
+      dup[x.code] = 1; live[x.code] = x;
+      var r = pos[x.code];
+      if (!r || r.qty <= 0) diffs.push('账户有持仓但订单重放无持仓：' + x.code + ' ' + x.qty + ' 股');
+      else if (r.qty !== x.qty) diffs.push('持仓数量差异 ' + x.code + '：账户 ' + x.qty + ' / 重放 ' + r.qty);
+      else if (Math.abs(r.cost - x.cost) > 0.01) diffs.push('持仓成本差异 ' + x.code + '：账户 ' + fmt2(x.cost) + ' / 重放 ' + fmt2(r.cost));
+    });
+    Object.keys(pos).forEach(function (code) {
+      if (pos[code].qty > 0 && !live[code]) diffs.push('订单重放有持仓但账户缺失：' + code + ' ' + pos[code].qty + ' 股');
+    });
+    return { ok: diffs.length === 0, diffs: diffs, replay: { cash: cash, realized: realized, positions: pos } };
+  }
+  function fmt2(v) { return Number(v || 0).toFixed(2); }
+  /* ============ 订单状态机（撤单 / 待成交订单） ============ */
+  function cancelPendingOrder(paper, id, ctx) {
+    var t = ctx || {};
+    if (!paper || !Array.isArray(paper.orders)) return { ok: false, reason: '账户不存在' };
+    var o = paper.orders.filter(function (x) { return x.id === id; })[0];
+    if (!o) return { ok: false, reason: '订单不存在' };
+    if (o.status !== 'pending') return { ok: false, reason: '只有待成交订单可以撤单（当前状态：' + o.status + '）' };
+    o.status = 'cancelled'; o.reason = t.reason || '用户撤单';
+    (o.events || (o.events = [])).push({ status: 'cancelled', t: t.nowLocal || '', utc: t.nowUtc || new Date().toISOString(), reason: o.reason });
+    return { ok: true, order: o };
+  }
+  function assertPendingFillable(paper, id, cfg, quote, ctx) {
+    var c = Object.assign({}, DEFAULT_PAPER_CFG, cfg || {}), t = ctx || {};
+    var o = paper && paper.orders ? paper.orders.filter(function (x) { return x.id === id; })[0] : null;
+    if (!o) return { ok: false, reason: '订单不存在' };
+    if (o.status !== 'pending') return { ok: false, reason: '订单不是待成交状态（' + o.status + '）' };
+    var vq = validateQuote(quote, { now: t.nowMs || Date.now(), maxAgeMs: c.quoteMaxAgeMs });
+    if (!vq.ok) return { ok: false, reason: '行情无效：' + vq.reasons.join('、') };
+    return { ok: true, order: o };
+  }
+
+  /* ============ 策略与参数版本 ============ */
+  function validateStrategy(s) {
+    var errs = [];
+    if (!s || typeof s !== 'object') return { ok: false, errors: ['策略不是对象'] };
+    if (!s.id || !/^[a-zA-Z0-9_\-]+$/.test(String(s.id))) errs.push('策略ID非法');
+    if (!s.name || !String(s.name).trim()) errs.push('缺少名称');
+    if (['template', 'single', 'rot'].indexOf(s.type) < 0) errs.push('策略类型非法');
+    if (!(s.version >= 1)) errs.push('版本号非法');
+    if (!Array.isArray(s.versions) || !s.versions.length) errs.push('缺少版本历史');
+    if (s.params != null && typeof s.params !== 'object') errs.push('参数格式非法');
+    return { ok: errs.length === 0, errors: errs };
+  }
+  function createStrategy(input, nowUtc) {
+    var t = nowUtc || new Date().toISOString();
+    var params = JSON.parse(JSON.stringify(input.params || {}));
+    return {
+      id: input.id || ('st_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)),
+      name: String(input.name || '未命名策略').trim(), type: input.type || 'template',
+      templateId: input.templateId || null, code: input.code || null, stratKey: input.stratKey || null,
+      params: params, enabled: false, version: 1,
+      versions: [{ v: 1, params: JSON.parse(JSON.stringify(params)), atUtc: t, note: '初始版本' }],
+      createdAtUtc: t, updatedAtUtc: t
+    };
+  }
+  function updateStrategy(s, patch, nowUtc) {
+    var t = nowUtc || new Date().toISOString(), cfgChanged = false;
+    if (patch.name != null && String(patch.name).trim() && String(patch.name).trim() !== s.name) { s.name = String(patch.name).trim(); s.updatedAtUtc = t; }
+    ['templateId', 'code', 'stratKey'].forEach(function (k) {
+      if (patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(s[k])) { s[k] = patch[k]; cfgChanged = true; }
+    });
+    if (patch.params !== undefined && JSON.stringify(patch.params) !== JSON.stringify(s.params)) {
+      s.params = JSON.parse(JSON.stringify(patch.params)); cfgChanged = true;
+    }
+    if (cfgChanged) {
+      s.version = (s.version || 1) + 1;
+      s.versions.push({ v: s.version, params: JSON.parse(JSON.stringify(s.params || {})), atUtc: t, note: patch.note || '参数/配置修改' });
+      s.updatedAtUtc = t;
+    }
+    return s;
+  }
+  function rollbackStrategy(s, version, nowUtc) {
+    var t = nowUtc || new Date().toISOString();
+    var hit = (s.versions || []).filter(function (x) { return x.v === version; })[0];
+    if (!hit) return { ok: false, reason: '找不到版本 v' + version };
+    s.params = JSON.parse(JSON.stringify(hit.params || {}));
+    s.version = (s.version || 1) + 1;
+    s.versions.push({ v: s.version, params: JSON.parse(JSON.stringify(s.params)), atUtc: t, note: '回滚到 v' + version });
+    s.updatedAtUtc = t;
+    return { ok: true, strategy: s };
+  }
+  function cloneStrategy(s, nowUtc) {
+    var t = nowUtc || new Date().toISOString();
+    return {
+      id: 'st_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+      name: s.name + ' 副本', type: s.type, templateId: s.templateId || null, code: s.code || null, stratKey: s.stratKey || null,
+      params: JSON.parse(JSON.stringify(s.params || {})), enabled: false, version: 1,
+      versions: [{ v: 1, params: JSON.parse(JSON.stringify(s.params || {})), atUtc: t, note: '复制自 ' + s.name + ' v' + s.version }],
+      createdAtUtc: t, updatedAtUtc: t
+    };
+  }
+
+  /* ============ 备份完整性 / AI 限流重试 ============ */
+  function validateBackup(obj) {
+    var errs = [];
+    if (!obj || typeof obj !== 'object') return { ok: false, errors: ['备份不是对象'] };
+    if (obj.schema !== 'quantself-backup-v1') errs.push('备份 schema 不匹配');
+    if (!obj.data || typeof obj.data !== 'object') errs.push('缺少 data 字段');
+    else {
+      if (obj.data.strategies != null) {
+        if (!Array.isArray(obj.data.strategies)) errs.push('strategies 格式错误');
+        else obj.data.strategies.forEach(function (s, i) { var v = validateStrategy(s); if (!v.ok) errs.push('策略#' + i + '：' + v.errors.join('、')); });
+      }
+      if (obj.data.paper != null) {
+        var p = obj.data.paper;
+        if (!(p.initCash >= 1000)) errs.push('模拟账户初始资金非法');
+        if (!Array.isArray(p.positions) || !Array.isArray(p.orders)) errs.push('模拟账户持仓/订单格式错误');
+      }
+      if (obj.data.cfg != null) {
+        var c = obj.data.cfg;
+        ['slippage', 'commission', 'minComm', 'stamp', 'maxSingleRatio', 'maxPositionRatio', 'maxTradesPerMin'].forEach(function (k) {
+          if (c[k] != null && !(isFinite(c[k]) && c[k] >= 0)) errs.push('配置 ' + k + ' 非法');
+        });
+      }
+    }
+    return { ok: errs.length === 0, errors: errs };
+  }
+  function aiLimiterCheck(times, nowMs, cfg) {
+    var c = Object.assign({ minIntervalMs: 1500, maxPerMin: 10 }, cfg || {});
+    var ts = (times || []).filter(function (t) { return nowMs - t < 60000; });
+    if (ts.length >= c.maxPerMin) return { ok: false, reason: 'AI 调用过于频繁（每分钟上限 ' + c.maxPerMin + ' 次）', times: ts };
+    var last = ts.length ? Math.max.apply(null, ts) : 0;
+    if (last && nowMs - last < c.minIntervalMs) return { ok: false, reason: 'AI 调用间隔过短（最小 ' + c.minIntervalMs + 'ms）', times: ts };
+    return { ok: true, times: ts.concat([nowMs]) };
+  }
+  function shouldRetryAi(errMsg, attempt, maxRetries) {
+    if (attempt >= (maxRetries || 0)) return false;
+    var m = String(errMsg || '');
+    if (/HTTP 4\d\d/.test(m) && !/HTTP 429/.test(m)) return false;
+    return true;
+  }
+  function aiCacheKey(model, messages) {
+    var s = String(model || '') + '|' + JSON.stringify(messages || []);
+    var h = 5381;
+    for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return 'ai_' + h.toString(36) + '_' + s.length;
+  }
 
   return {
     smaSeries: smaSeries, rsiSeries: rsiSeries, emaSeries: emaSeries, macd: macd, kdj: kdj, maxDrawdown: maxDrawdown, backtest: backtest, computeMetrics: computeMetrics,
     STRATS: STRATS, runSingleBacktest: runSingleBacktest, rotationBacktest: rotationBacktest,
-    PRESETS: PRESETS, selectStocks: selectStocks, buyFee: buyFee, sellFee: sellFee, zmap: zmap, zlog: zlog
+    PRESETS: PRESETS, selectStocks: selectStocks, buyFee: buyFee, sellFee: sellFee, zmap: zmap, zlog: zlog,
+    DEFAULT_PAPER_CFG: DEFAULT_PAPER_CFG, feeOf: feeOf, fillPrice: fillPrice, matchFill: matchFill, isFundCode: isFundCode, priceLimitOf: priceLimitOf,
+    validateBars: validateBars, validateQuote: validateQuote, simExecuteOrder: simExecuteOrder, verifyPaperConsistency: verifyPaperConsistency,
+    cancelPendingOrder: cancelPendingOrder, assertPendingFillable: assertPendingFillable,
+    validateStrategy: validateStrategy, createStrategy: createStrategy, updateStrategy: updateStrategy, rollbackStrategy: rollbackStrategy, cloneStrategy: cloneStrategy,
+    validateBackup: validateBackup, aiLimiterCheck: aiLimiterCheck, shouldRetryAi: shouldRetryAi, aiCacheKey: aiCacheKey
   };
 });
